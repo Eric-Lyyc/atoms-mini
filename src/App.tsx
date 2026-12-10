@@ -1,13 +1,15 @@
 import { useEffect, useRef, useState } from 'react';
 import type { FormEvent, KeyboardEvent } from 'react';
 import {
-  ArrowDownToLine, ArrowUp, ArrowUpRight, Box, Check, Code2, Columns2, Copy,
+  ArrowDownToLine, ArrowUp, ArrowUpRight, Box, Check, Code2, Columns2, Copy, Cloud,
   FlaskConical, Folder, GitCompareArrows, History, LayoutTemplate, ListTodo, Menu,
-  Monitor, PanelTop, Plus, RefreshCw, Smartphone, Sparkles, SplitSquareHorizontal, Square, Terminal, X,
+  Monitor, PanelTop, RefreshCw, Smartphone, Sparkles, SplitSquareHorizontal, Square, Terminal, X,
 } from 'lucide-react';
 import { Stage } from './agent';
 import { errorText, t } from './copy';
 import { PreviewPane } from './PreviewPane';
+import { PublishButton } from './PublishButton';
+import { CloudErrorCode, CloudSyncStatus } from './cloudWorkspace';
 import { standaloneHtml } from './preview';
 import type { DataValue } from './preview';
 import type { Project, Version } from './storage';
@@ -49,6 +51,26 @@ function Status({ state }: { state: Workspace }) {
   const live = state.online && state.health?.generationEnabled;
   const label = !state.online ? t('offline') : live ? t('live') : t('disabled');
   return <span className={'status-pill' + (live ? ' live' : '')} title={live ? state.health?.model : undefined}><i />{label}</span>;
+}
+
+function CloudStatus({ state }: { state: Workspace }) {
+  const project = state.project;
+  if (!project) return null;
+  const { status, error } = state.cloudState ?? { status: CloudSyncStatus.Pending };
+  const label = status === CloudSyncStatus.Conflict ? t('cloudConflict') : status === CloudSyncStatus.Synced ? t('cloudSynced') :
+    !state.online ? t('cloudOffline') : status === CloudSyncStatus.Syncing ? t('cloudSyncing') :
+    status === CloudSyncStatus.Failed ? t('cloudFailed') : t('cloudPending');
+  const details = status === CloudSyncStatus.Conflict ? t('cloudConflictHint') : error === CloudErrorCode.TooLarge ? t('cloudTooLarge') :
+    error === CloudErrorCode.Disabled ? t('cloudDisabled') : error === CloudErrorCode.RateLimited ? t('cloudRateLimited') :
+    status === CloudSyncStatus.Failed ? t('cloudSaveFailed') : label;
+  return <div className="cloud-indicator" title={details}>
+    <span className="status-pill" role="status" aria-label={details}><Cloud size={14}/>{label}</span>
+    {status === CloudSyncStatus.Conflict
+      ? <button className="icon-button" type="button" aria-label={t('cloudConflictCopy')} title={t('cloudConflictCopy')}
+        disabled={!state.online || state.busy} onClick={() => void state.resolveCloud(project.id)}><Copy size={14}/></button>
+      : status === CloudSyncStatus.Failed && <button className="icon-button" type="button" aria-label={t('cloudRetry')} title={t('cloudRetry')}
+        disabled={!state.online} onClick={() => state.retryCloud(project.id)}><RefreshCw size={14}/></button>}
+  </div>;
 }
 
 function Composer({ state, home = false }: { state: Workspace; home?: boolean }) {
@@ -111,7 +133,6 @@ function Sidebar({ state, show, dismiss }: { state: Workspace; show: boolean; di
       <button className={'nav-item' + (!state.projectId ? ' selected' : '')} type="button" onClick={() => { state.open(); dismiss(); }}>
         <PanelTop size={17}/>{t('navHome')}
       </button>
-      <button className="nav-item" type="button" onClick={() => { state.setDraft(''); state.open(); dismiss(); }}><Plus size={18}/>{t('newProject')}</button>
       <div className="nav-heading">{t('projects')} <span>{state.projects.length}</span></div>
       {!state.projects.length && <p className="nav-empty">{t('projectsEmpty')}</p>}
       {state.projects.map((project) => <button
@@ -131,6 +152,10 @@ function Home({ state }: { state: Workspace }) {
       <h1>{t('homeHeading')}</h1>
       <p className="lead">{t('homeLead')}</p>
       {state.error && <div className="error" role="alert">{errorText(state.error)}</div>}
+      {(state.projectRestoreFailed || (state.online && state.cloudRestoreFailed)) && <div className="cloud-restore" role="status">
+        <span>{state.projectRestoreFailed ? t('cloudProjectRestoreFailed') : t('cloudRestoreFailed')}</span>
+        <button className="button soft" type="button" disabled={!state.online} onClick={() => state.retryCloud()}>{t('cloudRetry')}</button>
+      </div>}
       <Composer state={state} home/>
       {state.online && state.health?.generationEnabled && state.health.model && <p className="active-model">
         {t('modelLabel')} · {state.health.model}
@@ -252,6 +277,7 @@ function StagePane({ state, project, viewing, onViewing }: { state: Workspace; p
   const last = project.runs.at(-1);
   const comparing = last?.status === RunStatus.Comparing && last.candidates;
   const canExport = !!version && !comparing;
+  const canPublish = !!current && !historic && viewing !== View.Versions && !comparing && !state.busy && !state.pending && state.online;
   const source = () => canExport ? standaloneHtml(version.artifact.html, project.id) : '';
 
   useEffect(() => {
@@ -300,6 +326,7 @@ function StagePane({ state, project, viewing, onViewing }: { state: Workspace; p
         <button type="button" className="icon-button" title={t('reload')} aria-label={t('reload')} onClick={() => { setReload((key) => key + 1); setFailure(''); onViewing(historic ? View.Versions : View.Preview); }} disabled={!canExport}><RefreshCw size={15}/></button>
         <span className="toolbar-divider"/>
         <button type="button" className="icon-button download" title={t('download')} aria-label={t('download')} onClick={download} disabled={!canExport}><ArrowDownToLine size={16}/></button>
+        <PublishButton projectId={project.id} eligible={canPublish} onError={setFailure}/>
       </div>
     </div>
     <div className="canvas">
@@ -350,6 +377,7 @@ export function App() {
       </button>
       {project && <span className="crumb"><span>/</span>{displayName(project)}</span>}
       <div className="header-right">
+        <CloudStatus state={state}/>
         <Status state={state}/>
         <a className="icon-button github" href="https://github.com/Eric-Lyyc/atoms-mini" target="_blank" rel="noreferrer" aria-label={t('source')} title={t('source')}><Code2 size={17}/></a>
       </div>
@@ -362,7 +390,7 @@ export function App() {
           <button type="button" aria-pressed={mobile === MobilePane.Stage} onClick={() => setMobile(MobilePane.Stage)}><Monitor size={15}/>{t('preview')}</button>
         </div>
         <Chat state={state}/>
-        <StagePane key={project.id} state={state} project={project} viewing={viewing} onViewing={setViewing}/>
+        <StagePane key={project.id + ':' + state.cloudReload} state={state} project={project} viewing={viewing} onViewing={setViewing}/>
       </main> : <Home state={state}/>}
     </div>
   </div>;

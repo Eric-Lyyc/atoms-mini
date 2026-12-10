@@ -39,6 +39,10 @@ export enum ErrorCode {
   RequestAborted = 'request_aborted',
   NotFound = 'not_found',
   MethodNotAllowed = 'method_not_allowed',
+  InvalidWorkspaceCredential = 'invalid_workspace_credential',
+  WorkspaceRevisionConflict = 'workspace_revision_conflict',
+  PublishIdempotencyConflict = 'publish_idempotency_conflict',
+  WritesDisabled = 'writes_disabled',
 }
 
 export class GenerationError extends Error {
@@ -75,11 +79,11 @@ export function mediaType(headers: Headers): string | undefined {
   return headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase();
 }
 
-async function readRequestJson(request: Request): Promise<unknown> {
+export async function readRequestJson(request: Request, maxBytes = MAX_REQUEST_BYTES): Promise<unknown> {
   const contentLength = request.headers.get('content-length');
   if (contentLength !== null) {
     if (!/^\d+$/.test(contentLength)) throw new GenerationError(ErrorCode.InvalidRequest, 400);
-    if (Number(contentLength) > MAX_REQUEST_BYTES) {
+    if (Number(contentLength) > maxBytes) {
       throw new GenerationError(ErrorCode.PayloadTooLarge, 413);
     }
   }
@@ -94,7 +98,7 @@ async function readRequestJson(request: Request): Promise<unknown> {
       const chunk = await reader.read();
       if (chunk.done) break;
       byteCount += chunk.value.byteLength;
-      if (byteCount > MAX_REQUEST_BYTES) throw new GenerationError(ErrorCode.PayloadTooLarge, 413);
+      if (byteCount > maxBytes) throw new GenerationError(ErrorCode.PayloadTooLarge, 413);
       body += decoder.decode(chunk.value, { stream: true });
     }
     return JSON.parse(body + decoder.decode());
@@ -135,4 +139,13 @@ export async function readGenerationRequest(request: Request): Promise<Generatio
     throw new GenerationError(ErrorCode.PayloadTooLarge, 413, requestId);
   }
   return { requestId, action, direction, prompt: prompt.trim(), html, diagnostic };
+}
+
+export const JSON_HEADERS = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' };
+
+export function jsonError(error: GenerationError, extraHeaders?: HeadersInit): Response {
+  const headers = new Headers(extraHeaders);
+  for (const [name, value] of Object.entries(JSON_HEADERS)) headers.set(name, value);
+  if (error.code === ErrorCode.RateLimited) headers.set('Retry-After', '60');
+  return Response.json({ code: error.code, requestId: error.requestId }, { status: error.status, headers });
 }

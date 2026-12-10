@@ -1,7 +1,10 @@
-import { generate } from './ark';
-import { ErrorCode, GenerationError, readGenerationRequest } from './protocol';
+import { cloudRequest, type CloudEnv } from './cloud';
+export { PublishedWork, WorkspaceStore } from './cloud';
 
-interface Env {
+import { generate } from './ark';
+import { ErrorCode, GenerationError, jsonError, JSON_HEADERS, readGenerationRequest } from './protocol';
+
+interface Env extends CloudEnv {
   GENERATION_ENABLED?: string;
   GENERATION_MODEL_ROLE?: string;
   COMPARISON_SEQUENTIAL?: string;
@@ -18,7 +21,6 @@ enum ModelRole {
 
 const DEFAULT_PRIMARY_MODEL = 'doubao-seed-2-1-lite-260915';
 const DEFAULT_BACKUP_MODEL = 'deepseek-v4-1-flash-economy-261017';
-const JSON_HEADERS = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' };
 
 function configuredModel(env: Env): string | undefined {
   // 每次请求只选部署指定的模型。请求失败仍使用原有错误与回放路径。
@@ -28,16 +30,12 @@ function configuredModel(env: Env): string | undefined {
   }
 }
 
-function jsonError(error: GenerationError, extraHeaders?: HeadersInit): Response {
-  const headers = new Headers(extraHeaders);
-  for (const [name, value] of Object.entries(JSON_HEADERS)) headers.set(name, value);
-  if (error.code === ErrorCode.RateLimited) headers.set('Retry-After', '60');
-  return Response.json({ code: error.code, requestId: error.requestId }, { status: error.status, headers });
-}
-
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
+    const cloud = cloudRequest(request, url, env);
+    if (cloud) return cloud;
+
     const key = env.LLM_API_KEY?.trim();
     const model = configuredModel(env);
     const generationEnabled = env.GENERATION_ENABLED === 'true' && Boolean(model && key && env.GENERATION_RATE_LIMIT);

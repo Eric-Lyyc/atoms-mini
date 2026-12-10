@@ -113,6 +113,8 @@ try {
   });
 
   await page.goto(service);
+  await page.getByRole('heading', { name: homeTitle, exact: true }).waitFor();
+  assert.equal(await page.getByRole('button', { name: '新建项目', exact: true }).count(), 0);
   await page.getByText('真实生成', {exact: true}).first().waitFor();
   await page.getByText('当前模型 · browser-fixture', { exact: true }).waitFor();
   const field = page.getByRole('textbox', { name: '描述你想做的应用' });
@@ -278,7 +280,37 @@ try {
   assert.equal(await sandbox().getByRole('heading', { name: '候选 B' }).isVisible(), true);
   assert.equal(await page.getByRole('alert').filter({ hasText: '本轮生成已中断' }).count(), 0);
 
-  console.log('Browser smoke passed: input/IME, save, two iterations, restore, compare A+B and partial failure, private data stays local during repair, comparison and project save retries, current project survives stale load, file export, offline replay, 390px layout.');
+  const recovery = await browser.newContext();
+  try {
+    const recoveryPage = await recovery.newPage();
+    const projectId = crypto.randomUUID();
+    const versionId = crypto.randomUUID();
+    const cloudProject = {
+      id: projectId, title: '云端恢复样例', kind: 'replay', updated: 1, currentId: versionId,
+      data: { tasks: [{ id: 'from-cloud', text: '从云端恢复的任务', done: false }] }, dataRevision: 4,
+      versions: [{
+        id: versionId, created: 1, artifact: { title: '云端恢复样例', plan: [], summary: '', html: fixture, limitations: [] },
+        metrics: { model: '', elapsedMs: 0, checks: 3 },
+      }],
+      runs: [], messages: [],
+    };
+    let unavailable = true;
+    await recoveryPage.route('**/api/workspace/projects/' + projectId, (route) => unavailable
+      ? route.fulfill({ status: 503, json: { code: 'service_unavailable' } })
+      : route.fulfill({ json: { revision: 2, mutationId: crypto.randomUUID(), project: cloudProject } }));
+    await recoveryPage.goto(service + '/#project/' + projectId);
+    const failure = recoveryPage.getByText('暂时无法从云端恢复此项目。请检查网络后重试。');
+    await failure.waitFor();
+    assert.equal(await recoveryPage.getByText('未找到此项目。').count(), 0);
+    unavailable = false;
+    await recoveryPage.getByRole('button', { name: '重试同步' }).click();
+    await recoveryPage.frameLocator('.stage-pane iframe.preview-frame').getByRole('checkbox', { name: '从云端恢复的任务' }).waitFor();
+    assert.equal(await failure.count(), 0);
+  } finally {
+    await recovery.close();
+  }
+
+  console.log('Browser smoke passed: input/IME, save, two iterations, restore, compare A+B and partial failure, private data stays out of model repair, comparison and project save retries, current project survives stale load, file export, offline replay, 390px layout, sidebar cleanup and deep-link cloud recovery.');
 } catch (error) {
   console.error('Browser smoke error:', {
     url: page.url(),

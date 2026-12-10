@@ -219,3 +219,40 @@ pre { margin: 0; padding: 14px; min-height: 420px; overflow: auto; color: #ece8f
   .view-tabs svg { display: none; }
 }
 @media (prefers-reduced-motion: reduce) { .spinner { animation: none; } }
+
+.cloud-indicator { display: flex; align-items: center; gap: 2px; }
+.cloud-indicator .status-pill { gap: 5px; }
+.cloud-indicator .icon-button { min-width: 28px; height: 29px; }
+.cloud-restore { display: flex; align-items: center; flex-wrap: wrap; gap: 9px; margin-bottom: 9px; font-size: 13px; color: var(--muted); }
+.publish-button { min-height: 33px; padding: 5px 9px; font-size: 12px; white-space: nowrap; }
+.publish-dialog { width: min(440px, calc(100% - 28px)); margin: auto; padding: 0; border: 1px solid var(--line); border-radius: 16px; color: var(--ink); background: #fff; box-shadow: 0 20px 68px #21174338; }
+.publish-dialog::backdrop { background: #21174370; }
+.publish-content { display: grid; gap: 12px; padding: clamp(18px, 4vw, 26px); }
+.publish-content h2 { font-size: 21px; }
+.publish-content p { font-size: 14px; color: var(--muted); line-height: 1.55; }
+.publish-work-title { overflow-wrap: anywhere; font-size: 14px; }
+.publish-actions { display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; margin-top: 4px; }
+.publish-link { width: 100%; border: 1px solid var(--line); padding: 9px; border-radius: 8px; background: var(--soft); color: var(--ink); font: inherit; font-size: 13px; }
+.published-shell { min-height: 100dvh; display: flex; flex-direction: column; }
+.published-shell .masthead { flex: none; }
+.published-shell .brand { color: var(--ink); text-decoration: none; }
+.published-title { font-size: 15px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.published-canvas { display: flex; flex-direction: column; }
+.published-canvas .empty-stage { flex: 1; min-height: calc(100dvh - 118px); }
+.published-canvas .empty-stage h1 { font-size: 20px; color: var(--ink); }
+.published-window { max-width: 1440px; }
+.published-window .preview-frame { height: calc(100dvh - 120px); }
+@media (max-width: 790px) {
+  .published-window .preview-frame { height: calc(100dvh - 75px); }
+  .published-window, .published-window .preview-pane, .published-window .preview-frame { min-height: 360px; }
+  .cloud-indicator { flex: none; }
+  .cloud-indicator .status-pill { font-size: 10px; padding: 4px 5px; }
+  .app-shell .header-right { min-width: 0; }
+  .app-shell .header-right > .status-pill {
+    display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; padding: 5px 6px; font-size: 10px;
+  }
+  .app-shell .header-right > .status-pill i { display: inline-block; margin-right: 4px; }
+}
+@media (max-width: 360px) {
+  .app-shell .masthead:has(.cloud-indicator) .github { display: none; }
+}
