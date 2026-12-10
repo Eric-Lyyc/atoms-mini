@@ -1,6 +1,6 @@
 import {
   PlanAction, type PlanAnswer, type PlanProposal, type PlanQuestion, type PlanRequest, type PlanResult,
-  PLAN_REQUEST_MAX_BYTES, validatePlanResult,
+  PLAN_REQUEST_LEASE_GRACE_MS, PLAN_REQUEST_MAX_BYTES, PLAN_REQUEST_TIMEOUT_MS, validatePlanResult,
 } from './planProtocol';
 
 export enum PlanPhase {
@@ -47,13 +47,27 @@ export async function fetchPlan(draft: PlanDraft, signal: AbortSignal): Promise<
   const input = planRequest(draft);
   const body = JSON.stringify(input);
   if (new TextEncoder().encode(body).byteLength > PLAN_REQUEST_MAX_BYTES) throw new Error('plan_too_large');
-  const response = await fetch('/api/plan', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body, signal,
-  }).catch(() => {
+  const now = Date.now();
+  const expiresAt = draft.request?.expiresAt;
+  // 总截止覆盖连接、上传和读取。租约余量留给中断传播与本地状态更新。
+  const deadline = expiresAt === undefined ? now + PLAN_REQUEST_TIMEOUT_MS
+    : Math.min(now + PLAN_REQUEST_TIMEOUT_MS, expiresAt - PLAN_REQUEST_LEASE_GRACE_MS);
+  signal.throwIfAborted();
+  if (deadline <= now) throw new Error('generation_timeout');
+  const timeout = AbortSignal.timeout(deadline - now);
+  const transport = AbortSignal.any([signal, timeout]);
+  function checkDeadline() {
     signal.throwIfAborted();
+    if (timeout.aborted || Date.now() >= deadline) throw new Error('generation_timeout');
+  }
+  const response = await fetch('/api/plan', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body, signal: transport,
+  }).catch(() => {
+    checkDeadline();
     throw new Error('stream_interrupted');
   });
   const output: unknown = await response.json().catch(() => null);
+  checkDeadline();
   if (!response.ok) {
     const code = (output as { code?: unknown } | null)?.code;
     throw new Error(typeof code === 'string' && /^[a-z_]{1,64}$/.test(code) ? code : 'service_unavailable');

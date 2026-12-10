@@ -5,6 +5,7 @@ import { Action, Direction, ProjectKind, RunStatus } from './types';
 import { PlanPhase, planBrief, type PlanDraft } from './projectPlan';
 import {
   MAX_GENERATION_SOURCE_BYTES, MAX_PLAN_GENERATION_REQUEST_BYTES, PLAN_BRIEF_MAX_LENGTH, PLAN_MAX_FEEDBACK_LENGTH,
+  PLAN_REQUEST_LEASE_GRACE_MS, PLAN_REQUEST_TIMEOUT_MS,
   PlanAction, PlanResultKind, validatePlanAnswers, type PlanAnswer, type PlanResult,
 } from './planProtocol';
 
@@ -81,8 +82,7 @@ function projectChanged(id: string): void {
 }
 // 无 Web Locks 的浏览器也要覆盖两路顺序生成、一次修复与启动校验的最大时长。
 const leaseMs = 7 * 60_000;
-// Worker 最长处理 120 秒，此处给请求往返留 5 秒。
-const planRequestLeaseMs = 125_000;
+const planRequestLeaseMs = PLAN_REQUEST_TIMEOUT_MS + PLAN_REQUEST_LEASE_GRACE_MS;
 let connection: Promise<IDBDatabase> | undefined;
 
 function open(): Promise<IDBDatabase> {
@@ -580,8 +580,15 @@ function confirmedState(snapshot: WorkspaceProject): CloudState {
 
 function restoredProject(remote: Project, local?: Project): Project {
   if (!local) return remote;
-  // 两边可能各自修改过相同版本。恢复后只有读取新修订的预览实例可以保存。
-  return { ...remote, dataRevision: Math.max(remote.dataRevision, local.dataRevision) + 1 };
+  const restored = { ...remote, dataRevision: Math.max(remote.dataRevision, local.dataRevision) + 1 };
+  // 同一项目的两个分支可能各自生成相同修订号，替换数据和问答时都使旧页面的快照失效。
+  if (remote.plan && local.plan?.id === remote.plan.id) {
+    restored.plan = {
+      ...remote.plan,
+      answersRevision: Math.max(remote.plan.answersRevision ?? 0, local.plan.answersRevision ?? 0) + 1,
+    };
+  }
+  return restored;
 }
 
 export function applyCloudProject(snapshot: WorkspaceProject): Promise<Project | undefined> {

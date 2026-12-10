@@ -140,6 +140,46 @@ test('automatic cloud replacement invalidates a preview of the previously synced
   assert.deepEqual((await cloud.readProject(project.id)).data, { branch: 'cloud' });
 });
 
+test('both cloud restore paths invalidate an equal-revision answer from another branch', async () => {
+  const store = await import('./storage');
+  for (const manual of [false, true]) {
+    const project = await store.createProject(ProjectKind.Real);
+    const initial = await store.startPlan(project.id, 'Build a task board');
+    assert.ok(initial.plan?.request);
+    const planId = initial.plan.id;
+    await store.resolvePlanRequest(project.id, planId, initial.plan.request.id, {
+      type: PlanResultKind.Questions,
+      questions: [{ id: 'scope', prompt: 'Choose a scope', kind: PlanQuestionKind.Single,
+        options: [{ id: 'work', label: 'Work' }, { id: 'private', label: 'Private' }] }],
+    });
+    const local = await store.updatePlanAnswers(project.id, planId, {
+      revision: 0, answer: { questionId: 'scope', optionIds: ['work'] },
+    });
+    assert.ok(local.plan?.answersRevision);
+    const revision = local.plan.answersRevision;
+    const upload = await store.prepareCloudWrite(project.id);
+    assert.ok(upload);
+    const snapshot = {
+      revision: upload.revision + 1,
+      mutationId: crypto.randomUUID(),
+      project: { ...local, plan: { ...local.plan, answers: [{ questionId: 'scope', optionIds: ['private'] }] } },
+    };
+    if (manual) assert.ok(await store.resolveCloudConflict(snapshot));
+    else {
+      await store.confirmCloudWrite(project.id, upload);
+      assert.ok(await store.applyCloudProject(snapshot));
+    }
+    await assert.rejects(store.requestNextPlan(project.id, planId, { skipAll: false, revision }), /plan_changed/);
+    const recovered = await store.readProject(project.id);
+    assert.ok(recovered.plan?.answersRevision && recovered.plan.answersRevision > revision);
+    const proposed = await store.requestNextPlan(project.id, planId, {
+      skipAll: false, revision: recovered.plan.answersRevision,
+    });
+    assert.ok(proposed.plan);
+    assert.deepEqual(planRequest(proposed.plan).answers?.[0].optionIds, ['private']);
+  }
+});
+
 test('project deletion discards the queued payload and tombstones both late restore paths', async () => {
   const cloud = await import('./storage');
   const project = await cloud.createProject(ProjectKind.Real, 'Delete fixture');
