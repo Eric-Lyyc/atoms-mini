@@ -266,6 +266,10 @@ pre { margin: 0; padding: 14px; min-height: 420px; overflow: auto; color: #ece8f
 }
 
 .composer-modes { display: flex; flex-wrap: wrap; gap: 5px; min-width: 0; }
+.chat-pane .composer-foot, .chat-pane .composer-modes { flex-wrap: nowrap; gap: 4px; }
+.chat-pane .composer-foot .segmented { padding: 2px; }
+.chat-pane .composer-foot .segmented button { min-height: 29px; padding: 4px; font-size: 11px; }
+.chat-pane .composer-foot > .button { flex: none; width: 34px; min-height: 34px; padding: 0; }
 .composer-mode-hint { color: var(--muted); font-size: 12px; }
 .candidate-model { overflow-wrap: anywhere; }
 .plan-card { max-width: 760px; min-height: 0; padding: clamp(16px, 4vw, 28px); display: grid; gap: 18px; color: var(--ink); }

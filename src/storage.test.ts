@@ -8,10 +8,47 @@ import {
 import { PlanPhase, planRequest, type PlanAnswersRevision } from './projectPlan';
 import {
   createProject, startRun, readProject, saveBusinessData, commitVersion, finishRun,
-  ProjectKind, RunStatus, resumePendingRun,
+  ProjectKind, RunStatus, resumePendingRun, readComposerSettings, updateComposerSettings, prepareCloudWrite,
+  resolvePlanRequest, saveCandidates, startPlan,
 } from './storage';
+import { ComposerMode, Direction } from './types';
 
 const artifact = { title: 'Test', plan: [], summary: '', html: '<html></html>', limitations: [] };
+
+test('composer choices are initialized with the project and independent patches merge before cloud backup', async () => {
+  const original = { mode: ComposerMode.Plan, race: true };
+  const first = await createProject(ProjectKind.Real, '', original);
+  const second = await createProject(ProjectKind.Real, '', { mode: ComposerMode.Build, race: true });
+  const opening = await prepareCloudWrite(first.id);
+  assert.ok(opening);
+  assert.deepEqual(JSON.parse(opening.body).project.composerSettings, original);
+  const initial = await startPlan(first.id, 'Build a task board');
+  assert.ok(initial.plan?.request);
+  await resolvePlanRequest(first.id, initial.plan.id, initial.plan.request.id, { error: 'service_unavailable' });
+  assert.deepEqual(readComposerSettings(await readProject(first.id)), original);
+  await Promise.all([
+    updateComposerSettings(first.id, { mode: ComposerMode.Build }),
+    updateComposerSettings(first.id, { race: false }),
+  ]);
+  assert.deepEqual(readComposerSettings(await readProject(first.id)), { mode: ComposerMode.Build, race: false });
+  assert.deepEqual(readComposerSettings(await readProject(second.id)), { mode: ComposerMode.Build, race: true });
+});
+
+test('legacy composer choices infer planning and historical comparisons without a migration', async () => {
+  const project = await createProject(ProjectKind.Real);
+  assert.deepEqual(readComposerSettings(project), { mode: ComposerMode.Build, race: false });
+  const run = await startRun(project.id, 'Compare views');
+  await saveCandidates(project.id, run.id, [
+    { direction: Direction.A, error: 'invalid_output' }, { direction: Direction.B, error: 'invalid_output' },
+  ], false);
+  const ended = await finishRun(project.id, run.id, RunStatus.Interrupted);
+  assert.deepEqual(readComposerSettings(ended), { mode: ComposerMode.Build, race: true });
+  const planned = await startPlan(project.id, 'Plan a new feature');
+  assert.equal(planned.composerSettings, undefined);
+  assert.deepEqual(readComposerSettings(planned), { mode: ComposerMode.Plan, race: true });
+  await updateComposerSettings(project.id, { race: false });
+  assert.deepEqual(readComposerSettings(await readProject(project.id)), { mode: ComposerMode.Plan, race: false });
+});
 
 test('sample data persists across reload and stale versions cannot write', async () => {
   const project = await createProject(ProjectKind.Replay, 'Sample');

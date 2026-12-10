@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import worker, { PublishedWork, WorkspaceStore } from './index';
 import type { ObjectStorage } from './cloud';
-import { ProjectKind } from '../src/types';
+import { ComposerMode, ProjectKind } from '../src/types';
 
 const origin = 'https://atoms-mini.example';
 const allow = { limit: async () => ({ success: true }) };
@@ -82,6 +82,7 @@ test('workspace Cas retains latest project, accepts retries and isolates anonymo
   const project = {
     id, title: '项目', kind: ProjectKind.Real, updated: 1, currentId: null,
     data: { rows: [1] }, dataRevision: 0, versions: [], messages: [], runs: [],
+    composerSettings: { mode: ComposerMode.Plan, race: true },
   };
   const first = { baseRevision: 0, revision: 1, mutationId: crypto.randomUUID(), project };
   const next = { baseRevision: 1, revision: 2, mutationId: crypto.randomUUID(), project: { ...project, data: { rows: [2] } } };
