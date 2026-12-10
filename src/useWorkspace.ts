@@ -14,7 +14,7 @@ import { Direction, ProjectKind, RunStatus } from './types';
 import type { Candidate, Result } from './types';
 import { t } from './copy';
 import { UUID_PATTERN } from './cloudProtocol';
-import { fetchPlan } from './projectPlan';
+import { fetchPlan, type PlanAnswersRevision } from './projectPlan';
 import { PLAN_MAX_PROMPT_LENGTH, type PlanAnswer } from './planProtocol';
 import { CloudErrorCode, CloudRequestError, CloudSyncStatus, workspaceCloud, type SyncState } from './cloudWorkspace';
 
@@ -420,7 +420,7 @@ export function useWorkspace() {
     }, project?.id);
   }
 
-  async function editPlan(change: Parameters<typeof updatePlanAnswers>[2]): Promise<number> {
+  async function editPlan(change: Parameters<typeof updatePlanAnswers>[2]): Promise<PlanAnswersRevision> {
     if (!project || !plan) throw new Error(StorageError.PlanStale);
     try {
       const updated = await updatePlanAnswers(project.id, plan.id, change);
@@ -545,9 +545,9 @@ export function useWorkspace() {
   return {
     project, projects, projectId, health, online, busy, activity, error, draft, setDraft, save,
     plan, planReconcile, startPlanning, approvePlan,
-    editPlanAnswer: (answer: PlanAnswer, revision: number) => editPlan({ answer, revision }),
-    movePlanQuestion: (index: number, revision: number) => editPlan({ index, revision }),
-    submitPlanAnswers: (skipAll: boolean, revision: number) => continuePlan({ skipAll, revision }),
+    editPlanAnswer: (answer: PlanAnswer, revision: PlanAnswersRevision) => editPlan({ answer, revision }),
+    movePlanQuestion: (index: number, revision: PlanAnswersRevision) => editPlan({ index, revision }),
+    submitPlanAnswers: (skipAll: boolean, revision: PlanAnswersRevision) => continuePlan({ skipAll, revision }),
     revisePlan: (feedback: string, token: string) => continuePlan({ feedback, token }),
     retryPlan: () => plan?.request ? continuePlan({ retry: plan.request.id }) : Promise.resolve(),
     cloudState: projectId ? cloudStates.get(projectId) : undefined,

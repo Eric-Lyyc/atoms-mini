@@ -5,7 +5,7 @@ import {
   MAX_GENERATION_SOURCE_BYTES, MAX_GENERATION_REQUEST_BYTES, PLAN_MAX_FEEDBACK_LENGTH, PLAN_MAX_OTHER_LENGTH,
   PLAN_MAX_PROMPT_LENGTH, PLAN_MAX_SUMMARY_LENGTH, PlanQuestionKind, PlanResultKind,
 } from './planProtocol';
-import { PlanPhase, planRequest } from './projectPlan';
+import { PlanPhase, planRequest, type PlanAnswersRevision } from './projectPlan';
 import {
   createProject, startRun, readProject, saveBusinessData, commitVersion, finishRun,
   ProjectKind, RunStatus, resumePendingRun,
@@ -140,23 +140,25 @@ test('automatic cloud replacement invalidates a preview of the previously synced
   assert.deepEqual((await cloud.readProject(project.id)).data, { branch: 'cloud' });
 });
 
-test('both cloud restore paths invalidate an equal-revision answer from another branch', async () => {
+test('cloud restores invalidate old answers even when an intervening plan replaced the restored one', async () => {
   const store = await import('./storage');
-  for (const manual of [false, true]) {
+  for (const mode of ['pull', 'conflict', 'replacement']) {
     const project = await store.createProject(ProjectKind.Real);
     const initial = await store.startPlan(project.id, 'Build a task board');
     assert.ok(initial.plan?.request);
     const planId = initial.plan.id;
-    await store.resolvePlanRequest(project.id, planId, initial.plan.request.id, {
-      type: PlanResultKind.Questions,
+    const questions = {
+      type: PlanResultKind.Questions as const,
       questions: [{ id: 'scope', prompt: 'Choose a scope', kind: PlanQuestionKind.Single,
         options: [{ id: 'work', label: 'Work' }, { id: 'private', label: 'Private' }] }],
-    });
+    };
+    const asked = await store.resolvePlanRequest(project.id, planId, initial.plan.request.id, questions);
     const local = await store.updatePlanAnswers(project.id, planId, {
-      revision: 0, answer: { questionId: 'scope', optionIds: ['work'] },
+      revision: asked.plan?.answersRevision ?? 0, answer: { questionId: 'scope', optionIds: ['work'] },
     });
     assert.ok(local.plan?.answersRevision);
     const revision = local.plan.answersRevision;
+    let previousRevision: PlanAnswersRevision = revision;
     const upload = await store.prepareCloudWrite(project.id);
     assert.ok(upload);
     const snapshot = {
@@ -164,14 +166,24 @@ test('both cloud restore paths invalidate an equal-revision answer from another 
       mutationId: crypto.randomUUID(),
       project: { ...local, plan: { ...local.plan, answers: [{ questionId: 'scope', optionIds: ['private'] }] } },
     };
-    if (manual) assert.ok(await store.resolveCloudConflict(snapshot));
-    else {
+    if (mode === 'pull') {
       await store.confirmCloudWrite(project.id, upload);
       assert.ok(await store.applyCloudProject(snapshot));
+    } else {
+      if (mode === 'replacement') {
+        const replacement = await store.startPlan(project.id, 'Build a different app');
+        assert.ok(replacement.plan?.request);
+        assert.notEqual(replacement.plan.id, planId);
+        const current = await store.resolvePlanRequest(project.id, replacement.plan.id, replacement.plan.request.id, questions);
+        previousRevision = current.plan?.answersRevision ?? 0;
+      }
+      assert.ok(await store.resolveCloudConflict(snapshot));
     }
     await assert.rejects(store.requestNextPlan(project.id, planId, { skipAll: false, revision }), /plan_changed/);
     const recovered = await store.readProject(project.id);
-    assert.ok(recovered.plan?.answersRevision && recovered.plan.answersRevision > revision);
+    assert.ok(recovered.plan?.answersRevision);
+    assert.notEqual(recovered.plan.answersRevision, snapshot.project.plan.answersRevision);
+    assert.notEqual(recovered.plan.answersRevision, previousRevision);
     const proposed = await store.requestNextPlan(project.id, planId, {
       skipAll: false, revision: recovered.plan.answersRevision,
     });
@@ -254,10 +266,15 @@ test('plan drafts retain normalized answers through errors and freeze them only 
     }],
   });
   assert.equal(input.plan?.phase, PlanPhase.Questions);
-  await store.updatePlanAnswers(project.id, planId, { revision: 0, answer: { questionId: 'formats', optionIds: ['csv'], other: ' Offline ' } });
-  await assert.rejects(store.requestNextPlan(project.id, planId, { skipAll: false, revision: 1 }), /plan_answers_needed/);
-  await store.updatePlanAnswers(project.id, planId, { revision: 1, answer: { questionId: 'medium', optionIds: [], skipped: true } });
-  const proposal = await store.requestNextPlan(project.id, planId, { skipAll: false, revision: 2 });
+  const first = await store.updatePlanAnswers(project.id, planId, {
+    revision: input.plan?.answersRevision ?? 0, answer: { questionId: 'formats', optionIds: ['csv'], other: ' Offline ' },
+  });
+  const revision = first.plan?.answersRevision ?? 0;
+  await assert.rejects(store.requestNextPlan(project.id, planId, { skipAll: false, revision }), /plan_answers_needed/);
+  const second = await store.updatePlanAnswers(project.id, planId, {
+    revision, answer: { questionId: 'medium', optionIds: [], skipped: true },
+  });
+  const proposal = await store.requestNextPlan(project.id, planId, { skipAll: false, revision: second.plan?.answersRevision ?? 0 });
   assert.ok(proposal.plan?.request);
   const initialRequest = proposal.plan.request.id;
   assert.deepEqual(planRequest(proposal.plan).answers?.map((answer) => answer.other), ['Offline', undefined]);
@@ -296,8 +313,10 @@ test('stale tabs cannot write or submit unseen answers or update an unseen propo
     id: 'scope', prompt: 'Choose a scope', kind: PlanQuestionKind.Single,
     options: [{ id: 'work', label: 'Work' }, { id: 'private', label: 'Private' }],
   };
-  await store.resolvePlanRequest(project.id, id, initial.plan.request.id, { type: PlanResultKind.Questions, questions: [question] });
-  const visible = await store.updatePlanAnswers(project.id, id, { answer: { questionId: 'scope', optionIds: ['work'] }, revision: 0 });
+  const asked = await store.resolvePlanRequest(project.id, id, initial.plan.request.id, { type: PlanResultKind.Questions, questions: [question] });
+  const visible = await store.updatePlanAnswers(project.id, id, {
+    revision: asked.plan?.answersRevision ?? 0, answer: { questionId: 'scope', optionIds: ['work'] },
+  });
   assert.ok(visible.plan);
   await store.updatePlanAnswers(project.id, id, { answer: { questionId: 'scope', optionIds: ['private'] }, revision: visible.plan.answersRevision ?? 0 });
   await assert.rejects(store.updatePlanAnswers(project.id, id, { index: 0, revision: visible.plan.answersRevision ?? 0 }), /plan_changed/);
@@ -384,12 +403,14 @@ test('legacy drafts without request leases or answer revisions allow explicit pr
       }],
     });
     assert.ok(questionDraft.plan);
-    delete questionDraft.plan.answersRevision;
-    await saveLegacy(questionDraft);
-    const updated = await store.updatePlanAnswers(project.id, waiting.plan.id, {
-      revision: 0, answer: { questionId: 'style', optionIds: ['simple'] },
-    });
-    assert.equal(updated.plan?.answersRevision, 1);
+    for (const prior of [undefined, 7]) {
+      questionDraft.plan.answersRevision = prior;
+      await saveLegacy(questionDraft);
+      const updated = await store.updatePlanAnswers(project.id, waiting.plan.id, {
+        revision: prior ?? 0, answer: { questionId: 'style', optionIds: ['simple'] },
+      });
+      assert.equal(typeof updated.plan?.answersRevision, 'string');
+    }
   } finally {
     db.close();
   }
@@ -418,13 +439,13 @@ test('the largest valid plan, answers, and feedback fit with a full UTF-8 HTML s
   const waiting = await store.startPlan(project.id, denseText(PLAN_MAX_PROMPT_LENGTH));
   assert.ok(waiting.plan?.request);
   const id = waiting.plan.id;
-  await store.resolvePlanRequest(project.id, id, waiting.plan.request.id, { type: PlanResultKind.Questions, questions });
-  for (const [revision, question] of questions.entries()) {
-    await store.updatePlanAnswers(project.id, id, { revision, answer: {
+  let answered = await store.resolvePlanRequest(project.id, id, waiting.plan.request.id, { type: PlanResultKind.Questions, questions });
+  for (const question of questions) {
+    answered = await store.updatePlanAnswers(project.id, id, { revision: answered.plan?.answersRevision ?? 0, answer: {
       questionId: question.id, optionIds: question.options.map((option) => option.id), other: denseText(PLAN_MAX_OTHER_LENGTH),
     } });
   }
-  const proposed = await store.requestNextPlan(project.id, id, { revision: questions.length, skipAll: false });
+  const proposed = await store.requestNextPlan(project.id, id, { revision: answered.plan?.answersRevision ?? 0, skipAll: false });
   assert.ok(proposed.plan?.request);
   const reviewed = await store.resolvePlanRequest(project.id, id, proposed.plan.request.id, { type: PlanResultKind.Plan, plan: proposal });
   assert.ok(reviewed.plan?.token);

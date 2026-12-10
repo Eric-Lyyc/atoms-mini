@@ -2,7 +2,7 @@ import { WORKSPACE_REQUEST_LIMIT, type WorkspaceProject, type WorkspaceRevision 
 import type { DataValue } from './preview';
 import type { Artifact, Candidate, Metrics } from './types';
 import { Action, Direction, ProjectKind, RunStatus } from './types';
-import { PlanPhase, planBrief, type PlanDraft } from './projectPlan';
+import { PlanPhase, planBrief, type PlanAnswersRevision, type PlanDraft } from './projectPlan';
 import {
   MAX_GENERATION_SOURCE_BYTES, MAX_PLAN_GENERATION_REQUEST_BYTES, PLAN_BRIEF_MAX_LENGTH, PLAN_MAX_FEEDBACK_LENGTH,
   PLAN_REQUEST_LEASE_GRACE_MS, PLAN_REQUEST_TIMEOUT_MS,
@@ -251,14 +251,14 @@ export function startPlan(id: string, prompt: string, lockHeld = false): Promise
   });
 }
 
-function assertAnswerRevision(draft: PlanDraft, revision: number): void {
-  // 老版草稿缺少修订号，它的初始问答快照视为第 0 版。
+function assertAnswerRevision(draft: PlanDraft, revision: PlanAnswersRevision): void {
+  // 旧草稿可读历史数值，没有修订号时以 0 比对。新写入一律使用独立标识。
   if (draft.phase !== PlanPhase.Questions || (draft.answersRevision ?? 0) !== revision) {
     throw new Error(StorageError.PlanChanged);
   }
 }
 
-export function updatePlanAnswers(id: string, planId: string, change: ({ answer: PlanAnswer } | { index: number }) & { revision: number }): Promise<Project> {
+export function updatePlanAnswers(id: string, planId: string, change: ({ answer: PlanAnswer } | { index: number }) & { revision: PlanAnswersRevision }): Promise<Project> {
   return modify(id, (project) => {
     const draft = currentPlan(project, planId);
     assertAnswerRevision(draft, change.revision);
@@ -269,12 +269,12 @@ export function updatePlanAnswers(id: string, planId: string, change: ({ answer:
     } else if (change.index >= 0 && change.index < draft.questions.length) {
       draft.questionIndex = change.index;
     }
-    draft.answersRevision = change.revision + 1;
+    draft.answersRevision = crypto.randomUUID();
     return project;
   });
 }
 
-type PlanContinuation = { retry: string } | { feedback: string; token: string } | { skipAll: boolean; revision: number };
+type PlanContinuation = { retry: string } | { feedback: string; token: string } | { skipAll: boolean; revision: PlanAnswersRevision };
 
 export function requestNextPlan(id: string, planId: string, continuation: PlanContinuation, lockHeld = false): Promise<Project> {
   return modify(id, (project) => {
@@ -301,6 +301,7 @@ export function requestNextPlan(id: string, planId: string, continuation: PlanCo
         : draft.answers.map((answer) => ({ ...answer, other: answer.other?.trim() || undefined }));
       if (!validatePlanAnswers(draft.questions, answers)) throw new Error(StorageError.PlanAnswers);
       draft.answers = answers;
+      draft.answersRevision = crypto.randomUUID();
     }
     draft.phase = PlanPhase.Request;
     draft.request = { id: crypto.randomUUID(), action, feedback, expiresAt: Date.now() + planRequestLeaseMs };
@@ -323,7 +324,7 @@ export function resolvePlanRequest(id: string, planId: string, requestId: string
       draft.questions = result.questions;
       draft.answers = [];
       draft.questionIndex = 0;
-      draft.answersRevision = 0;
+      draft.answersRevision = crypto.randomUUID();
       delete draft.request;
     } else {
       draft.phase = PlanPhase.Review;
@@ -579,16 +580,9 @@ function confirmedState(snapshot: WorkspaceProject): CloudState {
 }
 
 function restoredProject(remote: Project, local?: Project): Project {
-  if (!local) return remote;
-  const restored = { ...remote, dataRevision: Math.max(remote.dataRevision, local.dataRevision) + 1 };
-  // 同一项目的两个分支可能各自生成相同修订号，替换数据和问答时都使旧页面的快照失效。
-  if (remote.plan && local.plan?.id === remote.plan.id) {
-    restored.plan = {
-      ...remote.plan,
-      answersRevision: Math.max(remote.plan.answersRevision ?? 0, local.plan.answersRevision ?? 0) + 1,
-    };
-  }
-  return restored;
+  const restored = local ? { ...remote, dataRevision: Math.max(remote.dataRevision, local.dataRevision) + 1 } : remote;
+  // 云端可能重新装入已被其他计划替换的旧草稿，旧页面持有的任何答卷修订都必须失效。
+  return remote.plan ? { ...restored, plan: { ...remote.plan, answersRevision: crypto.randomUUID() } } : restored;
 }
 
 export function applyCloudProject(snapshot: WorkspaceProject): Promise<Project | undefined> {

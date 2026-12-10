@@ -12,6 +12,8 @@ export enum PlanPhase {
   Built = 'built',
 }
 
+export type PlanAnswersRevision = string | number;
+
 export interface PlanDraft {
   id: string;
   prompt: string;
@@ -21,7 +23,7 @@ export interface PlanDraft {
   questions: PlanQuestion[];
   answers: PlanAnswer[];
   questionIndex: number;
-  answersRevision?: number;
+  answersRevision?: PlanAnswersRevision;
   proposal?: PlanProposal;
   token?: string;
   request?: { id: string; action: PlanAction; feedback?: string; expiresAt?: number };
