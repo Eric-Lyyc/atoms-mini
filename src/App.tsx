@@ -1,0 +1,366 @@
+import { useEffect, useRef, useState } from 'react';
+import type { FormEvent, KeyboardEvent } from 'react';
+import {
+  ArrowDownToLine, ArrowUp, ArrowUpRight, Box, Check, Code2, Columns2, Copy,
+  FlaskConical, Folder, GitCompareArrows, History, LayoutTemplate, ListTodo, Menu,
+  Monitor, PanelTop, Plus, RefreshCw, Smartphone, Sparkles, SplitSquareHorizontal, Square, Terminal, X,
+} from 'lucide-react';
+import { Stage } from './agent';
+import { errorText, t } from './copy';
+import { PreviewPane } from './PreviewPane';
+import { standaloneHtml } from './preview';
+import type { DataValue } from './preview';
+import type { Project, Version } from './storage';
+import { Direction, ProjectKind, RunStatus } from './types';
+import type { Candidate, Metrics } from './types';
+import { useWorkspace } from './useWorkspace';
+
+type Workspace = ReturnType<typeof useWorkspace>;
+
+enum View {
+  Preview = 'preview',
+  Code = 'code',
+  Versions = 'versions',
+}
+
+enum MobilePane {
+  Chat = 'chat',
+  Stage = 'stage',
+}
+
+const stageName: Record<Stage, string> = {
+  [Stage.Request]: t('request'),
+  [Stage.Validate]: t('validate'),
+  [Stage.Boot]: t('boot'),
+  [Stage.Repair]: t('repair'),
+};
+
+const prompts = [
+  { name: t('exampleTodo'), prompt: t('todoPrompt'), Icon: ListTodo },
+  { name: t('exampleSplit'), prompt: t('splitPrompt'), Icon: SplitSquareHorizontal },
+  { name: t('exampleSite'), prompt: t('sitePrompt'), Icon: LayoutTemplate },
+];
+
+function displayName(project: Project) {
+  return project.title || t('untitled');
+}
+
+function Status({ state }: { state: Workspace }) {
+  const live = state.online && state.health?.generationEnabled;
+  const label = !state.online ? t('offline') : live ? t('live') : t('disabled');
+  return <span className={'status-pill' + (live ? ' live' : '')} title={live ? state.health?.model : undefined}><i />{label}</span>;
+}
+
+function Composer({ state, home = false }: { state: Workspace; home?: boolean }) {
+  const [race, setRace] = useState(false);
+  const area = useRef<HTMLTextAreaElement>(null);
+  const comparing = state.project?.runs.at(-1)?.status === RunStatus.Comparing;
+  const disabled = state.busy || comparing || state.pending || state.project?.kind === ProjectKind.Replay;
+  const canSend = !disabled && !!state.health?.generationEnabled && state.online && !!state.draft.trim();
+  function send(event: FormEvent) {
+    event.preventDefault();
+    if (canSend) void state.generate(race);
+  }
+  function key(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing || event.keyCode === 229) return;
+    event.preventDefault();
+    if (canSend) void state.generate(race);
+  }
+  return <>
+    <form className="composer" onSubmit={send}>
+      <textarea
+        ref={area}
+        aria-label={t('promptLabel')}
+        placeholder={home ? t('homePlaceholder') : t('iteratePlaceholder')}
+        value={state.draft}
+        maxLength={4000}
+        onChange={(event) => state.setDraft(event.target.value)}
+        onKeyDown={key}
+        disabled={disabled}
+        rows={home ? 3 : 2}
+      />
+      <div className="composer-foot">
+        <div className="segmented" aria-label={t('live')}>
+          <button type="button" aria-pressed={!race} onClick={() => setRace(false)} disabled={disabled}><Sparkles size={14}/>{t('single')}</button>
+          <button type="button" aria-pressed={race} onClick={() => setRace(true)} disabled={disabled}><GitCompareArrows size={14}/>{t('race')}</button>
+        </div>
+        {state.busy
+          ? <button type="button" className="button stop" onClick={state.stop}><Square size={13}/>{t('stop')}</button>
+          : <button type="submit" className="button primary" disabled={!canSend}>{home ? t('send') : t('iterate')}<ArrowUp size={16}/></button>}
+      </div>
+    </form>
+    {home && <div className="prompts" aria-label={t('promptLabel')}>
+      {prompts.map(({ name, prompt, Icon }) => <button key={name} type="button" className="chip" onClick={() => {
+        state.setDraft(prompt);
+        area.current?.focus();
+      }}><Icon size={15}/>{name}</button>)}
+    </div>}
+  </>;
+}
+
+function Controls({ state }: { state: Workspace }) {
+  if (state.project?.kind === ProjectKind.Replay) {
+    return <div className="replay-note"><FlaskConical size={17}/><div><strong>{t('replay')}</strong><span>{t('replayOnly')}</span></div></div>;
+  }
+  return <Composer state={state}/>;
+}
+
+function Sidebar({ state, show, dismiss }: { state: Workspace; show: boolean; dismiss: () => void }) {
+  return <aside className={'sidebar' + (show ? ' expanded' : '')}>
+    <nav aria-label={t('projects')}>
+      <button className={'nav-item' + (!state.projectId ? ' selected' : '')} type="button" onClick={() => { state.open(); dismiss(); }}>
+        <PanelTop size={17}/>{t('navHome')}
+      </button>
+      <button className="nav-item" type="button" onClick={() => { state.setDraft(''); state.open(); dismiss(); }}><Plus size={18}/>{t('newProject')}</button>
+      <div className="nav-heading">{t('projects')} <span>{state.projects.length}</span></div>
+      {!state.projects.length && <p className="nav-empty">{t('projectsEmpty')}</p>}
+      {state.projects.map((project) => <button
+        className={'nav-item project-link' + (project.id === state.projectId ? ' selected' : '')}
+        type="button" key={project.id} onClick={() => { state.open(project.id); dismiss(); }}
+        title={displayName(project)}
+      >{project.kind === ProjectKind.Replay ? <FlaskConical size={16}/> : <Folder size={16}/>}<span>{displayName(project)}</span></button>)}
+    </nav>
+    <p className="local-info"><Box size={14}/>{t('localData')}</p>
+  </aside>;
+}
+
+function Home({ state }: { state: Workspace }) {
+  return <main className="home">
+    <div className="intro">
+      <div className="home-symbol" aria-hidden="true"><Sparkles size={28} strokeWidth={1.6}/></div>
+      <h1>{t('homeHeading')}</h1>
+      <p className="lead">{t('homeLead')}</p>
+      {state.error && <div className="error" role="alert">{errorText(state.error)}</div>}
+      <Composer state={state} home/>
+      <div className="replay-tile">
+        <span className="sample-symbol"><FlaskConical size={20}/></span>
+        <div><h2>{t('replay')}</h2><p>{t('replayHint')}</p></div>
+        <button type="button" className="button soft" onClick={() => void state.openReplay()} disabled={state.busy}>{t('replayButton')}<ArrowUpRight size={15}/></button>
+      </div>
+      {state.projects.length > 0 && <section className="recent">
+        <h2>{t('recent')}</h2>
+        <div className="recent-grid">{state.projects.slice(0, 3).map((project) => <button className="recent-item" type="button" key={project.id} onClick={() => state.open(project.id)}>
+          <Folder size={19}/><span>{displayName(project)}</span><ArrowUpRight size={14}/>
+        </button>)}</div>
+      </section>}
+    </div>
+  </main>;
+}
+
+function RunBanner({ state }: { state: Workspace }) {
+  const [now, setNow] = useState(Date.now());
+  const activity = state.activity;
+  useEffect(() => {
+    if (!activity) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 300);
+    return () => window.clearInterval(timer);
+  }, [activity]);
+  if (!activity || activity.id !== state.projectId) return null;
+  const stages = Object.entries(activity.stages) as [Direction, Stage][];
+  return <div className="run-banner" role="status">
+    <div className="run-name"><i className="spinner"/><strong>{t('thinking')}</strong><span>{seconds(Math.max(0, now - activity.start))}</span></div>
+    <div className="stages">{stages.map(([branch, stage]) => <span key={branch}>{branch !== Direction.Single && (branch === Direction.A ? 'A · ' : 'B · ')}{stageName[stage]}</span>)}</div>
+  </div>;
+}
+
+function seconds(milliseconds: number) {
+  return (milliseconds / 1000).toFixed(1) + ' s';
+}
+
+function Meta({ metrics }: { metrics: Metrics }) {
+  return <div className="meta">
+    {metrics.model ? <><span>{metrics.model}</span><span>{seconds(metrics.elapsedMs)}</span></> : <span>{t('replay')}</span>}
+    <span className="checked"><Check size={13}/>{metrics.checks} {t('checks')}</span>
+    {metrics.repaired && <span>{t('repaired')}</span>}
+    {metrics.usage && <span title={t('tokenLabel')}>{metrics.usage.input} ↑ · {metrics.usage.output} ↓</span>}
+  </div>;
+}
+
+function Chat({ state }: { state: Workspace }) {
+  const project = state.project;
+  const version = project?.versions.find((version) => version.id === project.currentId);
+  const last = project?.runs.at(-1);
+  const diagnostic = state.error || (state.pending ? 'save_failed' : '') || (last?.status === RunStatus.Interrupted ? 'interrupted' : last?.status === RunStatus.Failed ? last.error : '');
+  const trail = useRef<HTMLDivElement>(null);
+  useEffect(() => { trail.current?.scrollTo({ top: trail.current.scrollHeight, behavior: 'instant' }); }, [project?.messages.length]);
+  return <section className="chat-pane" aria-label={t('chat')}>
+    <div className="pane-title"><Sparkles size={18}/><b>{t('studio')}</b></div>
+    <div className="trail" ref={trail}>
+      {project?.messages.map(({ speaker, text, runId }, index) => <div className={'bubble ' + speaker} key={runId + ':' + index}>
+        {speaker === 'assistant' && <span className="bubble-icon"><Sparkles size={15}/></span>}<div>{text}</div>
+      </div>)}
+      {version && <section className="run-card">
+        <h2><Check size={16}/>{t('saved')}</h2>
+        <Meta metrics={version.metrics}/>
+        {!!version.artifact.plan.length && <details><summary>{t('plan')}</summary><ul>{version.artifact.plan.map((point, index) => <li key={index}>{point}</li>)}</ul></details>}
+        {!!version.artifact.limitations.length && <details><summary>{t('limitations')}</summary><ul>{version.artifact.limitations.map((point, index) => <li key={index}>{point}</li>)}</ul></details>}
+      </section>}
+      <RunBanner state={state}/>
+      {diagnostic && <div className="error" role="alert">
+        {errorText(diagnostic)}
+        {state.pending && <>
+          <button type="button" className="button soft" disabled={state.busy} onClick={() => void state.retrySave()}>{t('retry')}</button>
+          <button type="button" className="button soft" disabled={state.busy} onClick={() => void state.discardSave()}>{t('discardSave')}</button>
+        </>}
+        {!state.pending && last && !state.draft && <button type="button" className="button soft" onClick={() => state.setDraft(last.prompt)}>{t('retry')}</button>}
+      </div>}
+    </div>
+    <Controls state={state}/>
+  </section>;
+}
+
+function OfficialPreview({ state, project, version, onError }: {
+  state: Workspace; project: Project; version: Version; onError: (message: string) => void;
+}) {
+  const revision = useRef(project.dataRevision);
+  return <PreviewPane html={version.artifact.html} title={version.artifact.title} initialData={project.data} onError={onError}
+    onSave={async (data: DataValue) => {
+      revision.current = await state.save(project.id, version.id, revision.current, data);
+    }}/>;
+}
+
+function CandidateCard({ candidate, state, project }: { candidate: Candidate; state: Workspace; project: Project }) {
+  const [failure, setFailure] = useState('');
+  const { result, direction } = candidate;
+  const name = direction === Direction.A ? t('candidateA') : t('candidateB');
+  return <article className="candidate">
+    <header><span className="candidate-symbol">{direction.toUpperCase()}</span><div><h2>{name}</h2><p>{direction === Direction.A ? t('candidateAHint') : t('candidateBHint')}</p></div></header>
+    {result ? <>
+      <Meta metrics={result.metrics}/>
+      {failure ? <div className="error" role="alert">{failure}</div>
+        : <PreviewPane html={result.artifact.html} initialData={project.data} title={result.artifact.title + ' · ' + name} onError={setFailure}/>}
+      <button type="button" className="button primary" disabled={state.busy || !!failure} onClick={() => void state.choose(result)}>{t('select')}<Check size={16}/></button>
+    </> : <div className="error">
+      {errorText(candidate.error ?? 'invalid_output')}
+      <p>{seconds(candidate.elapsedMs ?? 0)} · {candidate.checks ?? 0} {t('checks')}</p>
+      {candidate.diagnostic && <p>{candidate.diagnostic}</p>}
+    </div>}
+  </article>;
+}
+
+function StagePane({ state, project, viewing, onViewing }: { state: Workspace; project: Project; viewing: View; onViewing: (view: View) => void }) {
+  const [narrow, setNarrow] = useState(false);
+  const [reload, setReload] = useState(0);
+  const [copied, setCopied] = useState(false);
+  const [failure, setFailure] = useState('');
+  const [historic, setHistoric] = useState<Version | null>(null);
+  const current = project.versions.find((item) => item.id === project.currentId);
+  const version = historic ?? current;
+  const last = project.runs.at(-1);
+  const comparing = last?.status === RunStatus.Comparing && last.candidates;
+  const canExport = !!version && !comparing;
+  const source = () => canExport ? standaloneHtml(version.artifact.html, project.id) : '';
+
+  useEffect(() => {
+    setFailure('');
+    setHistoric(null);
+    if (current?.id) onViewing(View.Preview);
+  }, [current?.id, onViewing]);
+
+  async function copy() {
+    if (!canExport) return;
+    try {
+      await navigator.clipboard.writeText(source());
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1600);
+    } catch {
+      setFailure(t('copy_failed'));
+    }
+  }
+
+  function download() {
+    if (!canExport) return;
+    const url = URL.createObjectURL(new Blob([source()], { type: 'text/html' }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = version.artifact.title.replace(/[^-\p{L}\p{N} ]/gu, '').trim().slice(0, 65) + '.html';
+    link.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  function change(view: View) {
+    setFailure('');
+    if (view === View.Versions) setHistoric(null);
+    onViewing(view);
+  }
+
+  return <section className="stage-pane" aria-label={t('preview')}>
+    <div className="stage-toolbar">
+      <div className="view-tabs">
+        <button type="button" className={viewing === View.Preview ? 'selected' : ''} onClick={() => change(View.Preview)}><Monitor size={16}/>{t('preview')}</button>
+        <button type="button" disabled={!canExport} className={viewing === View.Code ? 'selected' : ''} onClick={() => change(View.Code)}><Code2 size={16}/>{t('code')}</button>
+        <button type="button" disabled={!current || !!comparing} className={viewing === View.Versions ? 'selected' : ''} onClick={() => change(View.Versions)}><History size={16}/>{t('history')}</button>
+      </div>
+      <div className="stage-actions">
+        <button type="button" className="icon-button" title={t('desktop')} aria-label={t('desktop')} aria-pressed={!narrow} onClick={() => setNarrow(false)} disabled={!canExport}><Monitor size={16}/></button>
+        <button type="button" className="icon-button" title={t('mobile')} aria-label={t('mobile')} aria-pressed={narrow} onClick={() => setNarrow(true)} disabled={!canExport}><Smartphone size={16}/></button>
+        <button type="button" className="icon-button" title={t('reload')} aria-label={t('reload')} onClick={() => { setReload((key) => key + 1); change(View.Preview); }} disabled={!canExport}><RefreshCw size={15}/></button>
+        <span className="toolbar-divider"/>
+        <button type="button" className="icon-button download" title={t('download')} aria-label={t('download')} onClick={download} disabled={!canExport}><ArrowDownToLine size={16}/></button>
+      </div>
+    </div>
+    <div className="canvas">
+      {failure && <div className="error" role="alert">{failure}</div>}
+      {comparing ? <>
+        <div className="compare-heading"><div><span className="eyebrow"><Columns2 size={15}/>{last.sequential ? t('sequence') : t('parallel')}</span><h2>{t('compareTitle')}</h2><p>{t('compareHint')}</p></div><button type="button" className="button soft" disabled={state.busy} onClick={() => void state.discardCompare()}>{t('cancelCompare')}</button></div>
+        <div className="compare-grid">{comparing.map((candidate) => <CandidateCard key={last.id + candidate.direction} candidate={candidate} project={project} state={state}/>)}</div>
+      </> : viewing === View.Code && canExport ? <div className="code-panel">
+        <div className="code-top"><span><Terminal size={16}/> {version.artifact.title}.html</span><button type="button" className="button soft" onClick={() => void copy()}>{copied ? <Check size={15}/> : <Copy size={15}/>} {copied ? t('copied') : t('copy')}</button></div>
+        <pre tabIndex={0}><code>{source()}</code></pre>
+      </div> : viewing === View.Versions && !historic ? <div className="history-list">
+        <h2>{t('history')}</h2>
+        {[...project.versions].reverse().map((item, index) => <button type="button" className="history-item" key={item.id} onClick={() => { setHistoric(item); setFailure(''); }}>
+          <History size={17}/><span><strong>{t('versionLabel')} {project.versions.length - index} · {item.artifact.title}</strong><small>{new Date(item.created).toLocaleString('zh-CN')}</small></span>
+          {item.id === project.currentId ? <span className="small-tag">{t('versionCurrent')}</span> : item.restoredFrom && <span className="small-tag">{t('versionRestored')}</span>}
+          <ArrowUpRight size={15}/>
+        </button>)}
+      </div> : version ? <div className={'app-window' + (narrow ? ' narrow' : '')}>
+        <div className="window-top"><span className="window-dots" aria-hidden="true"><i/><i/><i/></span><strong>{version.artifact.title}</strong><span className="small-tag">{historic ? t('versionPreview') : project.kind === ProjectKind.Replay ? t('replay') : t('loadedVersion')}</span></div>
+        {historic ? <>
+          <div className="history-bar"><span>{t('previewOnly')}</span><button type="button" className="button primary" disabled={state.busy || historic.id === project.currentId} onClick={() => void state.restore(historic)}>{t('restore')}</button></div>
+          <PreviewPane key={historic.id + ':' + reload} html={historic.artifact.html} initialData={project.data} onError={setFailure} title={t('versionPreview')}/>
+        </> : <OfficialPreview key={version.id + ':' + reload} state={state} project={project} version={version} onError={setFailure}/>}
+      </div> : <div className="empty-stage"><span><Sparkles size={27}/></span><h2>{t('waiting')}</h2><p>{t('waitingHint')}</p></div>}
+    </div>
+  </section>;
+}
+
+export function App() {
+  const state = useWorkspace();
+  const [menu, setMenu] = useState(false);
+  const [viewing, setViewing] = useState(View.Preview);
+  const [mobile, setMobile] = useState(MobilePane.Chat);
+  const project = state.project;
+  const compare = project?.runs.at(-1)?.status === RunStatus.Comparing;
+  useEffect(() => { setViewing(View.Preview); setMobile(MobilePane.Chat); }, [state.projectId]);
+  useEffect(() => {
+    if (project?.currentId || compare) setMobile(MobilePane.Stage);
+  }, [project?.currentId, compare]);
+
+  return <div className="app-shell">
+    <header className="masthead">
+      <button className="icon-button menu-toggle" type="button" aria-label={t('projects')} aria-expanded={menu} onClick={() => setMenu(!menu)}>
+        {menu ? <X size={20}/> : <Menu size={20}/>}
+      </button>
+      <button className="brand" type="button" onClick={() => state.open()}>
+        <span className="logo"><Sparkles size={19} strokeWidth={1.8}/></span><b>Atoms Mini</b>
+      </button>
+      {project && <span className="crumb"><span>/</span>{displayName(project)}</span>}
+      <div className="header-right">
+        <Status state={state}/>
+        <a className="icon-button github" href="https://github.com/Eric-Lyyc/atoms-mini" target="_blank" rel="noreferrer" aria-label={t('source')} title={t('source')}><Code2 size={17}/></a>
+      </div>
+    </header>
+    <div className={'shell-grid' + (project ? ' in-workspace' : '')}>
+      <Sidebar state={state} show={menu} dismiss={() => setMenu(false)}/>
+      {project ? <main className={'workspace mobile-' + mobile}>
+        <div className="mobile-tabs">
+          <button type="button" aria-pressed={mobile === MobilePane.Chat} onClick={() => setMobile(MobilePane.Chat)}><Sparkles size={15}/>{t('chat')}</button>
+          <button type="button" aria-pressed={mobile === MobilePane.Stage} onClick={() => setMobile(MobilePane.Stage)}><Monitor size={15}/>{t('preview')}</button>
+        </div>
+        <Chat state={state}/>
+        <StagePane key={project.id} state={state} project={project} viewing={viewing} onViewing={setViewing}/>
+      </main> : <Home state={state}/>}
+    </div>
+  </div>;
+}

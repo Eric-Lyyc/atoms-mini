@@ -1,0 +1,197 @@
+import assert from 'node:assert/strict';
+import { mkdir, readFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { chromium } from 'playwright';
+
+const service = process.env.ATOMS_TEST_URL ?? 'http://127.0.0.1:48214';
+const screenshotDir = 'output/playwright';
+const fixture = await readFile(new URL('../src/samples/studio.html', import.meta.url), 'utf8');
+const browser = await chromium.launch({ executablePath: process.env.ATOMS_CHROMIUM_PATH });
+const context = await browser.newContext({ viewport: { width: 1280, height: 850 }, acceptDownloads: true });
+const page = await context.newPage();
+const requests = [];
+page.setDefaultTimeout(6000);
+page.on('pageerror', (error) => console.error('Browser runtime:', error.message));
+let turn = 0;
+let mode = 'single';
+
+function sandbox(which = 0) {
+  return page.frameLocator('.stage-pane iframe.preview-frame').nth(which);
+}
+
+async function click(name) {
+  await page.getByRole('button', { name, exact: true }).click();
+}
+
+async function send(prompt, action) {
+  const field = page.getByRole('textbox', { name: '描述你想做的应用' });
+  await field.fill(prompt);
+  await click(action);
+}
+
+async function addTask(name, which = 0) {
+  await sandbox(which).getByRole('textbox', { name: '新任务' }).fill(name);
+  await sandbox(which).getByRole('button', { name: '添加任务' }).click();
+  try {
+    await sandbox(which).getByRole('checkbox', { name, exact: true }).waitFor();
+  } catch (error) {
+    const frames = await page.locator('iframe.preview-frame').evaluateAll((nodes) => nodes.map((node) => ({
+      title: node.title, hiddenCheck: !!node.closest('[inert]'),
+    })));
+    const status = await sandbox(which).getByRole('status').allTextContents().catch(() => []);
+    const workspaceAlerts = await page.getByRole('alert').allTextContents();
+    console.error('Task save failed', { frames, status, workspaceAlerts });
+    throw error;
+  }
+}
+
+function modelOutput(req) {
+  let heading = ['第一版任务板', '深色任务板', '带优先级任务板', '恢复后任务板'][turn];
+  if (req.direction !== 'single') heading = '候选 ' + req.direction.toUpperCase();
+  const color = turn === 1 ? '#24312e' : '#20453b';
+  const preview = fixture.replace('今天，做点小事。', heading).replace('#20453b', color);
+  const html = mode === 'unready' ? preview.replace('window.AtomsData.ready();', '') : preview;
+  return {
+    title: heading,
+    plan: ['创建任务与完成状态'],
+    summary: '浏览器回归模拟的应用已生成。',
+    html,
+    limitations: [],
+  };
+}
+
+function event(name, payload) {
+  return 'event: ' + name + '\ndata: ' + JSON.stringify(payload) + '\n\n';
+}
+
+try {
+  await mkdir(screenshotDir, { recursive: true });
+  // 仅拦截测试浏览器的请求。此脚本不会向生产模型发付费调用。
+  await page.route('**/api/health', (route) => route.fulfill({ json: { ok: true, generationEnabled: true, model: 'browser-fixture' } }));
+  await page.route('**/api/generate', async (route) => {
+    const payload = route.request().postDataJSON();
+    requests.push(payload);
+    if (mode === 'a-fails' && payload.direction === 'a') {
+      await route.fulfill({status: 429, json: {code: 'upstream_rate_limited'}});
+      return;
+    }
+    const html = JSON.stringify(modelOutput(payload));
+    await route.fulfill({
+      contentType: 'text/event-stream',
+      body: event('delta', {text: html}) +
+        event('done', {model: 'browser-fixture', elapsedMs: 125, finishReason: 'stop', usage: { input: 25, output: 30 }}),
+    });
+  });
+
+  await page.goto(service);
+  await page.getByText('真实生成', {exact: true}).first().waitFor();
+  const field = page.getByRole('textbox', { name: '描述你想做的应用' });
+  await field.fill('创建我的任务板');
+  await field.dispatchEvent('keydown', { key: 'Enter', isComposing: true });
+  assert.equal(requests.length, 0);
+  await click('开始生成');
+  await sandbox().getByRole('heading', { name: '第一版任务板' }).waitFor();
+  await addTask('保留业务数据');
+
+  turn = 1;
+  await send('换成深色主题', '发送修改');
+  await sandbox().getByRole('heading', { name: '深色任务板' }).waitFor();
+  await sandbox().getByRole('checkbox', { name: '保留业务数据' }).waitFor();
+  turn = 2;
+  await send('添加优先级入口', '发送修改');
+  await sandbox().getByRole('heading', { name: '带优先级任务板' }).waitFor();
+  await sandbox().getByRole('checkbox', { name: '保留业务数据' }).waitFor();
+  assert.deepEqual(requests.map((req) => req.action), ['create', 'iterate', 'iterate']);
+  assert.match(requests[1].html, /第一版任务板/);
+  assert.match(requests[2].html, /深色任务板/);
+
+  await click('版本历史');
+  await page.getByRole('button', { name: /版本 1/ }).click();
+  await sandbox().getByRole('heading', { name: '第一版任务板' }).waitFor();
+  await addTask('历史临时数据');
+  await click('恢复为新版本');
+  await sandbox().getByRole('heading', { name: '第一版任务板' }).waitFor();
+  await page.getByText('当前产物', { exact: true }).waitFor();
+  await sandbox().getByRole('checkbox', { name: '保留业务数据' }).waitFor();
+  assert.equal(await sandbox().getByRole('checkbox', { name: '历史临时数据' }).count(), 0);
+  assert.equal(requests.length, 3);
+
+  // 两个成功产物可独立试用。采用 B 后只看到正式数据，刷新后仍是 B。
+  await click('两路赛马');
+  mode = 'both-succeed';
+  await send('两路比较', '发送修改');
+  await sandbox().getByRole('heading', { name: '候选 A' }).waitFor();
+  await sandbox(1).getByRole('heading', { name: '候选 B' }).waitFor();
+  await addTask('A 的试用数据');
+  assert.equal(await sandbox(1).getByRole('checkbox', { name: 'A 的试用数据' }).count(), 0);
+  await page.getByRole('button', { name: '采用此版本' }).nth(1).click();
+  await page.getByText('当前产物', { exact: true }).waitFor();
+  await page.reload();
+  await sandbox().getByRole('heading', { name: '候选 B' }).waitFor();
+  await sandbox().getByRole('checkbox', { name: '保留业务数据' }).waitFor();
+  assert.equal(await sandbox().getByRole('checkbox', { name: 'A 的试用数据' }).count(), 0);
+
+  mode = 'a-fails';
+  await click('两路赛马');
+  await send('验证部分失败', '发送修改');
+  await page.locator('.candidate .error').filter({ hasText: '模型服务达到限额，请稍后重试。' }).waitFor();
+  await click('采用此版本');
+  await page.getByText('当前产物', { exact: true }).waitFor();
+  assert.equal(requests.length, 7);
+  const further = requests.slice(3);
+  assert.deepEqual(further.map((req) => req.direction).sort(), ['a', 'a', 'b', 'b']);
+  assert.equal(further[0].prompt, further[1].prompt);
+  assert.equal(further[2].prompt, further[3].prompt);
+
+  // 没有完成应用自身的初始化握手时，启动校验应阻止提交，并且只允许修复一次。
+  mode = 'unready';
+  await click('单路生成');
+  await send('验证启动握手', '发送修改');
+  await page.getByRole('alert').filter({ hasText: '生成内容未通过运行检查' }).waitFor({ timeout: 14000 });
+  assert.equal(requests.length, 9);
+  assert.deepEqual(requests.slice(-2).map((req) => req.action), ['iterate', 'repair']);
+  await sandbox().getByRole('heading', { name: '候选 B' }).waitFor();
+
+  await click('查看代码');
+  const source = await page.locator('pre code').textContent();
+  assert.match(source, /候选 B/);
+  const download = page.waitForEvent('download');
+  await click('下载 HTML');
+  const filename = join(screenshotDir, 'browser-smoke-export.html');
+  await (await download).saveAs(filename);
+  assert.equal(await readFile(filename, 'utf8'), source);
+  const standalone = await context.newPage();
+  await standalone.goto(pathToFileURL(filename).href);
+  await standalone.getByRole('textbox', { name: '新任务' }).fill('独立 HTML 操作');
+  await standalone.getByRole('button', { name: '添加任务' }).click();
+  await standalone.getByRole('checkbox', { name: '独立 HTML 操作' }).waitFor();
+  await standalone.close();
+
+  // 全新上下文首次打开后即断网，避免已下载的校验 Worker 掩盖回放依赖。
+  const offline = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const mobile = await offline.newPage();
+  await mobile.goto(service);
+  await mobile.getByRole('heading', { name: '用一句话，造一个应用。' }).waitFor();
+  await offline.setOffline(true);
+  await mobile.getByRole('button', { name: '试用示例' }).click();
+  const offlineFrame = mobile.frameLocator('.stage-pane iframe.preview-frame');
+  await offlineFrame.getByRole('textbox', { name: '新任务' }).fill('离线回放数据');
+  await offlineFrame.getByRole('button', { name: '添加任务' }).click();
+  await offlineFrame.getByRole('checkbox', { name: '离线回放数据' }).waitFor();
+  await mobile.screenshot({ path: join(screenshotDir, 'browser-smoke-mobile.png') });
+  assert.equal(await mobile.evaluate(() => document.documentElement.scrollWidth), 390);
+  await offline.close();
+  assert.equal(requests.length, 9);
+  console.log('Browser smoke passed: input/IME, save, two iterations, restore, compare A+B and partial failure, readiness and single repair, file export, offline replay, 390px layout.');
+} catch (error) {
+  console.error('Browser smoke error:', {
+    url: page.url(),
+    actions: requests.map(({ action, direction }) => ({ action, direction })),
+    visibleText: (await page.locator('main').innerText().catch(() => '')).slice(-1600),
+  });
+  await page.screenshot({ path: join(screenshotDir, 'browser-smoke-error.png') }).catch(() => undefined);
+  throw error;
+} finally {
+  await browser.close();
+}

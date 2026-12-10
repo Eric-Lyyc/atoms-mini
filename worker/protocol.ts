@@ -1,0 +1,126 @@
+export enum GenerationAction {
+  Create = 'create',
+  Iterate = 'iterate',
+  Repair = 'repair',
+}
+
+export enum Direction {
+  Single = 'single',
+  A = 'a',
+  B = 'b',
+}
+
+export enum ErrorCode {
+  GenerationDisabled = 'generation_disabled',
+  InvalidOrigin = 'invalid_origin',
+  InvalidContentType = 'invalid_content_type',
+  PayloadTooLarge = 'payload_too_large',
+  InvalidRequest = 'invalid_request',
+  RateLimited = 'rate_limited',
+  ServiceUnavailable = 'service_unavailable',
+  UpstreamAuth = 'upstream_auth',
+  UpstreamBilling = 'upstream_billing',
+  UpstreamRateLimited = 'upstream_rate_limited',
+  UpstreamUnavailable = 'upstream_unavailable',
+  UpstreamRejected = 'upstream_rejected',
+  GenerationTimeout = 'generation_timeout',
+  StreamInterrupted = 'stream_interrupted',
+  OutputTruncated = 'output_truncated',
+  OutputBlocked = 'output_blocked',
+  InvalidOutput = 'invalid_output',
+  OutputTooLarge = 'output_too_large',
+  RequestAborted = 'request_aborted',
+  NotFound = 'not_found',
+  MethodNotAllowed = 'method_not_allowed',
+}
+
+export class GenerationError extends Error {
+  constructor(readonly code: ErrorCode, readonly status: number, readonly requestId?: string) {
+    super(code);
+  }
+}
+
+export interface GenerationRequest {
+  requestId: string;
+  action: GenerationAction;
+  direction: Direction;
+  prompt: string;
+  html?: string;
+  diagnostic?: string;
+}
+
+const MAX_REQUEST_BYTES = 192 * 1024;
+const MAX_SOURCE_BYTES = 96 * 1024;
+const MAX_PROMPT_LENGTH = 4_000;
+const MAX_DIAGNOSTIC_LENGTH = 2_000;
+const REQUEST_FIELDS = new Set(['requestId', 'action', 'direction', 'prompt', 'html', 'diagnostic']);
+const encoder = new TextEncoder();
+
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+export function mediaType(headers: Headers): string | undefined {
+  return headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase();
+}
+
+async function readRequestJson(request: Request): Promise<unknown> {
+  const contentLength = request.headers.get('content-length');
+  if (contentLength !== null) {
+    if (!/^\d+$/.test(contentLength)) throw new GenerationError(ErrorCode.InvalidRequest, 400);
+    if (Number(contentLength) > MAX_REQUEST_BYTES) {
+      throw new GenerationError(ErrorCode.PayloadTooLarge, 413);
+    }
+  }
+  if (!request.body) throw new GenerationError(ErrorCode.InvalidRequest, 400);
+  const reader = request.body.getReader();
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  let byteCount = 0;
+  let body = '';
+  try {
+    // Content-Length 只用于提前拒绝，实际读取仍逐块计算原始字节数。
+    for (;;) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      byteCount += chunk.value.byteLength;
+      if (byteCount > MAX_REQUEST_BYTES) throw new GenerationError(ErrorCode.PayloadTooLarge, 413);
+      body += decoder.decode(chunk.value, { stream: true });
+    }
+    return JSON.parse(body + decoder.decode());
+  } catch (error) {
+    void reader.cancel().catch(() => {});
+    if (error instanceof GenerationError) throw error;
+    throw new GenerationError(ErrorCode.InvalidRequest, 400);
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+export async function readGenerationRequest(request: Request): Promise<GenerationRequest> {
+  if (mediaType(request.headers) !== 'application/json') {
+    throw new GenerationError(ErrorCode.InvalidContentType, 415);
+  }
+  const body = await readRequestJson(request);
+  if (!isRecord(body) || typeof body.requestId !== 'string' || !/^[a-zA-Z0-9_-]{1,80}$/.test(body.requestId)) {
+    throw new GenerationError(ErrorCode.InvalidRequest, 400);
+  }
+  const { action, direction, prompt, html, diagnostic, requestId } = body;
+  if (
+    Object.keys(body).some((key) => !REQUEST_FIELDS.has(key)) ||
+    (action !== GenerationAction.Create && action !== GenerationAction.Iterate && action !== GenerationAction.Repair) ||
+    (direction !== Direction.Single && direction !== Direction.A && direction !== Direction.B) ||
+    typeof prompt !== 'string' || !prompt.trim() || prompt.length > MAX_PROMPT_LENGTH ||
+    (html !== undefined && typeof html !== 'string') ||
+    (diagnostic !== undefined && (typeof diagnostic !== 'string' || !diagnostic.trim() || diagnostic.length > MAX_DIAGNOSTIC_LENGTH)) ||
+    (action === GenerationAction.Iterate && !html?.trim()) ||
+    (action === GenerationAction.Repair && diagnostic === undefined) ||
+    (action !== GenerationAction.Repair && diagnostic !== undefined) ||
+    (action === GenerationAction.Create && html !== undefined)
+  ) {
+    throw new GenerationError(ErrorCode.InvalidRequest, 400, requestId);
+  }
+  if (html !== undefined && encoder.encode(html).byteLength > MAX_SOURCE_BYTES) {
+    throw new GenerationError(ErrorCode.PayloadTooLarge, 413, requestId);
+  }
+  return { requestId, action, direction, prompt: prompt.trim(), html, diagnostic };
+}
