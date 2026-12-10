@@ -1,6 +1,7 @@
 import type { WorkspaceProject, WorkspaceProjectList, WorkspaceRevision } from './cloudProtocol';
 import {
-  applyCloudProject, confirmCloudWrite, listProjectIds, localCloudState, onProjectChange,
+  applyCloudProject, confirmCloudWrite, confirmProjectDeletion, deleteLocalProject, isProjectDeleted,
+  listPendingProjectDeletions, listProjectIds, localCloudState, onProjectChange, onProjectDeletion,
   prepareCloudWrite, resolveCloudConflict, StorageError, type Project,
 } from './storage';
 
@@ -19,6 +20,7 @@ export enum CloudErrorCode {
   RateLimited = 'rate_limited',
   TooLarge = 'payload_too_large',
   NotFound = 'not_found',
+  ProjectDeleted = 'workspace_project_deleted',
   InvalidRequest = 'invalid_request',
 }
 
@@ -83,10 +85,12 @@ export async function cloudJson<T>(path: string, init: RequestInit, signal?: Abo
   return await response.json() as T;
 }
 
-async function privateRequest<T>(path: string, signal: AbortSignal, body?: string): Promise<T> {
+async function privateRequest<T>(
+  path: string, signal: AbortSignal, method = 'GET', body?: string,
+): Promise<T> {
   const headers = new Headers({ Authorization: 'Bearer ' + await workspaceIdentity() });
   if (body !== undefined) headers.set('Content-Type', 'application/json');
-  return cloudJson<T>(path, { headers, method: body === undefined ? 'GET' : 'PUT', body }, signal);
+  return cloudJson<T>(path, { headers, method, body }, signal);
 }
 
 async function remoteProject(id: string, signal: AbortSignal): Promise<WorkspaceProject | undefined> {
@@ -110,6 +114,7 @@ type WorkspaceCloudOptions = {
   state: (id: string, state: SyncState) => void;
   restored: (project: Project) => void;
   restoreFailed: (failed: boolean) => void;
+  pendingDeletions: (count: number) => void;
 };
 
 export function workspaceCloud(options: WorkspaceCloudOptions) {
@@ -118,6 +123,7 @@ export function workspaceCloud(options: WorkspaceCloudOptions) {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let running = false;
   let scan = false;
+  let scanDeletions = false;
   let pull = false;
   let resumeAt = 0;
 
@@ -136,6 +142,7 @@ export function workspaceCloud(options: WorkspaceCloudOptions) {
   }
 
   async function restore(id: string): Promise<Project | undefined> {
+    if (await isProjectDeleted(id)) return undefined;
     const snapshot = await remoteProject(id, stop.signal);
     if (!snapshot) return undefined;
     const project = await applyCloudProject(snapshot);
@@ -169,8 +176,12 @@ export function workspaceCloud(options: WorkspaceCloudOptions) {
       options.state(id, { status: CloudSyncStatus.Syncing });
       let ack: WorkspaceRevision;
       try {
-        ack = await privateRequest<WorkspaceRevision>(workspacePath + '/' + id, stop.signal, attempt.body);
+        ack = await privateRequest<WorkspaceRevision>(workspacePath + '/' + id, stop.signal, 'PUT', attempt.body);
       } catch (error) {
+        if (error instanceof CloudRequestError && error.code === CloudErrorCode.ProjectDeleted) {
+          await deleteLocalProject(id, true);
+          return;
+        }
         if (!(error instanceof CloudRequestError) || error.code !== CloudErrorCode.Conflict) throw error;
         const remote = await remoteProject(id, stop.signal);
         if (!remote || !sameRevision(attempt, remote)) throw error;
@@ -179,17 +190,52 @@ export function workspaceCloud(options: WorkspaceCloudOptions) {
       if (!sameRevision(attempt, ack)) throw new CloudRequestError(CloudErrorCode.Unavailable);
       const complete = await confirmCloudWrite(id, ack);
       if (complete) options.state(id, { status: CloudSyncStatus.Synced });
-      else enqueue(id);
+      else if (!(await isProjectDeleted(id))) enqueue(id);
     };
     // 跨标签页优先用 Web Locks 合并传输，存储层幂等快照和云端 CAS 负责最后校验。
     if (navigator.locks) await navigator.locks.request('atoms-mini:cloud:' + id, { signal: stop.signal }, send);
     else await send();
   }
 
+  async function pendingDeletions(): Promise<string[]> {
+    const ids = await listPendingProjectDeletions();
+    if (!stop.signal.aborted) options.pendingDeletions(ids.length);
+    return ids;
+  }
+
+  function scheduleDeletions(): void {
+    scanDeletions = true;
+    // 离线也立即更新侧栏，待处理标记留在 IndexedDB，网络可用时从同一份记录补发。
+    void pendingDeletions().catch(() => undefined);
+    schedule();
+  }
+
+  async function syncDeletions(): Promise<boolean> {
+    scanDeletions = false;
+    for (const id of await pendingDeletions()) {
+      if (stop.signal.aborted || !navigator.onLine) break;
+      try {
+        const ack = await privateRequest<{ deleted: true }>(workspacePath + '/' + id, stop.signal, 'DELETE');
+        if (ack.deleted === true) await confirmProjectDeletion(id);
+      } catch (failure) {
+        if (failure instanceof CloudRequestError && failure.code === CloudErrorCode.RateLimited) {
+          resumeAt = Date.now() + failure.retryAfter * 1000;
+          scanDeletions = true;
+          await pendingDeletions();
+          return false;
+        }
+        // 连接或服务失败时由下次启动、重连或用户重试从持久化标记恢复。
+      }
+    }
+    await pendingDeletions();
+    return true;
+  }
+
   async function flush(): Promise<void> {
     if (running || stop.signal.aborted || !navigator.onLine) return;
     running = true;
     try {
+      if (scanDeletions && !(await syncDeletions())) return;
       if (pull) {
         pull = false;
         try {
@@ -230,18 +276,23 @@ export function workspaceCloud(options: WorkspaceCloudOptions) {
       if (!stop.signal.aborted) options.restoreFailed(true);
     } finally {
       running = false;
-      if (queued.size || scan || pull) schedule();
+      if (queued.size || scan || scanDeletions || pull) schedule();
     }
   }
 
   const unsubscribe = onProjectChange(enqueue);
+  const unsubscribeDeletion = onProjectDeletion((id) => {
+    queued.delete(id);
+    scheduleDeletions();
+  });
   return {
     refresh() {
       pull = true;
       scan = true;
-      schedule();
+      scheduleDeletions();
     },
     retry: enqueue,
+    retryDeletions: scheduleDeletions,
     restore,
     async resolve(id: string) {
       const snapshot = await remoteProject(id, stop.signal);
@@ -256,6 +307,7 @@ export function workspaceCloud(options: WorkspaceCloudOptions) {
       stop.abort();
       clearTimeout(timer);
       unsubscribe();
+      unsubscribeDeletion();
     },
   };
 }

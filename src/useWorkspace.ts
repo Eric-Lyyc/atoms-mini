@@ -6,11 +6,13 @@ import type { DataValue } from './preview';
 import {
   commitVersion, createProject, finishRun, listProjects, projectLock, readProject, readRecoverableProject,
   resumePendingRun, saveBusinessData, saveCandidates, startRun, StorageError,
+  deleteLocalProject, isProjectDeleted, onProjectDeletion,
 } from './storage';
 import type { Project, Run, Version } from './storage';
 import { Direction, ProjectKind, RunStatus } from './types';
 import type { Candidate, Result } from './types';
 import { t } from './copy';
+import { UUID_PATTERN } from './cloudProtocol';
 import { CloudErrorCode, CloudRequestError, CloudSyncStatus, workspaceCloud, type SyncState } from './cloudWorkspace';
 
 export type Health = {
@@ -48,22 +50,42 @@ export function useWorkspace() {
   const [cloudStates, setCloudStates] = useState<ReadonlyMap<string, SyncState>>(() => new Map());
   const [cloudReloads, setCloudReloads] = useState<ReadonlyMap<string, number>>(() => new Map());
   const [cloudRestoreFailed, setCloudRestoreFailed] = useState(false);
+  const [pendingDeletions, setPendingDeletions] = useState(0);
   const [projectRestoreIssue, setProjectRestoreIssue] = useState<string | null>(null);
   const cloud = useRef<(ReturnType<typeof workspaceCloud> & { reload: () => void }) | null>(null);
   const [pendingSaves, setPendingSaves] = useState<ReadonlyMap<string, Attempt>>(() => new Map());
   const inFlight = useRef<AbortController | null>(null);
+  const inFlightProject = useRef<string | null>(null);
+  const deletedProjects = useRef(new Set<string>());
   const deferredSaves = useRef(new Map<string, Attempt>());
   const project = projects.find((item) => item.id === projectId);
   const pending = projectId ? pendingSaves.get(projectId) : undefined;
 
   function apply(project: Project) {
-    setProjects((current) => [project, ...current.filter((item) => item.id !== project.id)].sort((a, b) => b.updated - a.updated));
+    setProjects((current) => deletedProjects.current.has(project.id) ? current :
+      [project, ...current.filter((item) => item.id !== project.id)].sort((a, b) => b.updated - a.updated));
   }
 
   useEffect(() => {
     let alive = true;
     let loadSequence = 0;
+    const channel = typeof BroadcastChannel === 'undefined' ? null : new BroadcastChannel('atoms-mini:project-deletions');
+    function removeFromView(id: string) {
+      loadSequence += 1;
+      deletedProjects.current.add(id);
+      setProjects((current) => current.filter((project) => project.id !== id));
+      if (deferredSaves.current.delete(id)) setPendingSaves(new Map(deferredSaves.current));
+      if (inFlightProject.current === id) inFlight.current?.abort();
+      if (projectLocation() === id) {
+        goToProject();
+        setProjectId(null);
+        setDraft('');
+        setError('');
+        setProjectRestoreIssue(null);
+      }
+    }
     function showRestored(project: Project) {
+      if (deletedProjects.current.has(project.id)) return;
       // 同一次更新提交恢复后的数据和预览代次，重挂载的 iframe 只能收到新快照。
       apply(project);
       setCloudReloads((current) => new Map(current).set(project.id, (current.get(project.id) ?? 0) + 1));
@@ -80,8 +102,13 @@ export function useWorkspace() {
       try {
         const local = await listProjects();
         if (!isCurrentLoad()) return;
-        setProjects(local);
-        if (!id || inFlight.current) return;
+        setProjects(local.filter((project) => !deletedProjects.current.has(project.id)));
+        if (!id) return;
+        if (await isProjectDeleted(id)) {
+          if (isCurrentLoad()) removeFromView(id);
+          return;
+        }
+        if (!isCurrentLoad() || inFlight.current) return;
         if (!local.some((project) => project.id === id)) {
           if (!navigator.onLine) {
             setProjectRestoreIssue(id);
@@ -103,7 +130,7 @@ export function useWorkspace() {
         if (isCurrentLoad()) {
           setError((error) => error === StorageError.Missing ? '' : error);
           setProjectRestoreIssue((issue) => issue === id ? null : issue);
-          setProjects(current);
+          setProjects(current.filter((project) => !deletedProjects.current.has(project.id)));
         }
       } catch (failure) {
         if (isCurrentLoad()) setError(errorCode(failure));
@@ -111,7 +138,7 @@ export function useWorkspace() {
     }
     const sync = workspaceCloud({
       state(id, status) {
-        if (alive) setCloudStates((current) => new Map(current).set(id, status));
+        if (alive && !deletedProjects.current.has(id)) setCloudStates((current) => new Map(current).set(id, status));
       },
       restored(project) {
         if (!alive) return;
@@ -122,7 +149,25 @@ export function useWorkspace() {
       restoreFailed(failed) {
         if (alive) setCloudRestoreFailed(failed);
       },
+      pendingDeletions(count) {
+        if (alive) setPendingDeletions(count);
+      },
     });
+    const stopDeletion = onProjectDeletion((id) => {
+      removeFromView(id);
+      channel?.postMessage(id);
+    });
+    if (channel) channel.onmessage = (message) => {
+      const id: unknown = message.data;
+      if (typeof id !== 'string' || !UUID_PATTERN.test(id)) return;
+      // 以同源 IndexedDB 的提交结果为准，广播仅用于使其他标签页的旧结果失效。
+      void isProjectDeleted(id).then((removed) => {
+        if (!alive || !removed) return;
+        removeFromView(id);
+        sync.retryDeletions();
+        void loadProjects();
+      }).catch(() => undefined);
+    };
     cloud.current = { ...sync, reload: () => void loadProjects() };
     function routeChanged() {
       setError('');
@@ -167,6 +212,8 @@ export function useWorkspace() {
       alive = false;
       window.removeEventListener('hashchange', routeChanged);
       sync.dispose();
+      stopDeletion();
+      channel?.close();
       cloud.current = null;
       window.removeEventListener('focus', focused);
       window.removeEventListener('online', connectionChanged);
@@ -194,7 +241,11 @@ export function useWorkspace() {
     setBusy(true);
     setError('');
     let ownerId = lockProjectId ?? projectLocation();
-    const execute = () => work(controller.signal, (id) => { ownerId = id; });
+    inFlightProject.current = ownerId;
+    const execute = () => work(controller.signal, (id) => {
+      ownerId = id;
+      inFlightProject.current = id;
+    });
     try {
       if (lockProjectId && navigator.locks) {
         await navigator.locks.request(projectLock(lockProjectId), { ifAvailable: true }, async (lock) => {
@@ -208,6 +259,7 @@ export function useWorkspace() {
       if (projectLocation() === ownerId) setError(controller.signal.aborted ? 'interrupted' : errorCode(failure));
     } finally {
       inFlight.current = null;
+      inFlightProject.current = null;
       setActivity(null);
       setBusy(false);
     }
@@ -215,7 +267,7 @@ export function useWorkspace() {
 
   function makePending(targetId: string, value?: Attempt) {
     // 保存失败后，另一个项目的重试或放弃只影响自己的记录。
-    if (value) deferredSaves.current.set(targetId, value);
+    if (value && !deletedProjects.current.has(targetId)) deferredSaves.current.set(targetId, value);
     else if (!deferredSaves.current.delete(targetId)) return;
     setPendingSaves(new Map(deferredSaves.current));
   }
@@ -369,12 +421,27 @@ export function useWorkspace() {
     }
   }
 
+  async function removeProject(id: string): Promise<void> {
+    if (inFlightProject.current === id) throw new Error(StorageError.Busy);
+    if (navigator.locks) {
+      await navigator.locks.request(projectLock(id), { ifAvailable: true }, async (lock) => {
+        if (!lock) throw new Error(StorageError.Busy);
+        await deleteLocalProject(id);
+      });
+    } else {
+      await deleteLocalProject(id);
+    }
+  }
+
   return {
     project, projects, projectId, health, online, busy, activity, error, draft, setDraft, save,
     cloudState: projectId ? cloudStates.get(projectId) : undefined,
     cloudReload: projectId ? cloudReloads.get(projectId) ?? 0 : 0,
     cloudRestoreFailed,
     projectRestoreFailed: projectId !== null && projectRestoreIssue === projectId,
+    pendingDeletions,
+    removeProject,
+    retryDeletions: () => cloud.current?.retryDeletions(),
     retryCloud(id?: string) {
       if (id) cloud.current?.retry(id);
       else {

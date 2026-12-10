@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import worker, { PublishedWork, WorkspaceStore } from './index';import type { ObjectStorage } from './cloud';
+import worker, { PublishedWork, WorkspaceStore } from './index';
+import type { ObjectStorage } from './cloud';
 import { ProjectKind } from '../src/types';
 
 const origin = 'https://atoms-mini.example';
@@ -47,10 +48,16 @@ function namespace(make: (state: { storage: ObjectStorage }) => { fetch(request:
       const existing = objects.get(id);
       if (existing) return existing;
       const records = new Map<string, unknown>();
+      let pending = Promise.resolve();
       const storage: ObjectStorage = {
         async get<T>(key: string) { return records.get(key) as T | undefined; },
         async put<T>(key: string, value: T) { records.set(key, structuredClone(value)); },
-        async transaction<T>(action: (transaction: Pick<ObjectStorage, 'get' | 'put'>) => Promise<T>) { return action(storage); },
+        async delete(key: string) { return records.delete(key); },
+        transaction<T>(action: (transaction: Pick<ObjectStorage, 'get' | 'put' | 'delete'>) => Promise<T>) {
+          const operation = pending.then(() => action(storage));
+          pending = operation.then(() => undefined, () => undefined);
+          return operation;
+        },
         async list<T>({ prefix, startAfter, limit }: { prefix: string; startAfter?: string; limit: number }) {
           return new Map(Array.from(records.keys()).sort()
             .filter((key) => key.startsWith(prefix) && (!startAfter || key > startAfter))
@@ -155,4 +162,67 @@ test('workspace IP write limit is independent of per-workspace and publishing li
     body: JSON.stringify({ title: '作品', html: '<!doctype html><main>发布</main>', data: null }),
   }), env);
   assert.equal(publish.status, 201);
+});
+
+test('deletion stays in its anonymous scope and prevents late puts while preserving a published snapshot', async () => {
+  const env = {
+    WORKSPACE_SYNC_ENABLED: 'true',
+    WORKSPACE_STORE: namespace((state) => new WorkspaceStore(state)),
+    WORKSPACE_WRITE_RATE_LIMIT: allow,
+    WORKSPACE_IP_RATE_LIMIT: allow,
+    PUBLISHING_ENABLED: 'true',
+    PUBLISHED_WORKS: namespace((state) => new PublishedWork(state)),
+    PUBLISH_WRITE_RATE_LIMIT: allow,
+  };
+  const bearer = credential();
+  const stranger = credential();
+  const base = origin + '/api/workspace/projects';
+  const url = base + '/' + id;
+  const put = (projectId: string, token = bearer) => worker.fetch(new Request(base + '/' + projectId, {
+    method: 'PUT',
+    headers: { Origin: origin, 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+    body: JSON.stringify({
+      baseRevision: 0, revision: 1, mutationId: id,
+      project: { id: projectId, title: '项目', kind: ProjectKind.Real, updated: 1, currentId: null,
+        data: { shared: 1 }, dataRevision: 0, versions: [], messages: [], runs: [] },
+    }),
+  }), env);
+  const remove = (target = url, token = bearer, site = origin) => worker.fetch(new Request(target, {
+    method: 'DELETE',
+    headers: { Origin: site, ...(token ? { Authorization: 'Bearer ' + token } : {}) },
+  }), env);
+  const work = { title: '作品', html: '<!doctype html><main>保留的公开作品</main>', data: { shared: 1 } };
+  const shared = await worker.fetch(new Request(origin + '/api/works', {
+    method: 'POST',
+    headers: { Origin: origin, 'Content-Type': 'application/json', 'Idempotency-Key': id },
+    body: JSON.stringify(work),
+  }), env);
+  assert.equal(shared.status, 201);
+  assert.equal((await put(id)).status, 200);
+  assert.equal((await remove(url, '')).status, 401);
+  assert.equal((await remove(url, bearer, 'https://unrelated.example')).status, 403);
+  assert.deepEqual(await (await remove(url, stranger)).json(), { deleted: true });
+  const auth = { Authorization: 'Bearer ' + bearer };
+  const get = (target: string) => worker.fetch(new Request(target, { headers: auth }), env);
+  assert.equal((await get(url)).status, 200);
+  const deleted = await remove();
+  assert.equal(deleted.status, 200);
+  assert.deepEqual(await deleted.json(), { deleted: true });
+  assert.equal((await remove()).status, 200);
+  assert.equal((await get(url)).status, 404);
+  assert.deepEqual(await (await get(base)).json(), { projects: [], cursor: null });
+  const replay = await put(id);
+  assert.equal(replay.status, 410);
+  assert.equal((await replay.json()).code, 'workspace_project_deleted');
+  const neverBackedUp = crypto.randomUUID();
+  assert.equal((await remove(base + '/' + neverBackedUp)).status, 200);
+  assert.equal((await put(neverBackedUp)).status, 410);
+  const racing = crypto.randomUUID();
+  const racingUrl = base + '/' + racing;
+  const [putResponse, deleteResponse] = await Promise.all([put(racing), remove(racingUrl)]);
+  assert.ok([200, 410].includes(putResponse.status));
+  assert.equal(deleteResponse.status, 200);
+  assert.equal((await get(racingUrl)).status, 404);
+  const publicResponse = await worker.fetch(new Request(origin + '/api/works/' + id), env);
+  assert.deepEqual(await publicResponse.json(), work);
 });
