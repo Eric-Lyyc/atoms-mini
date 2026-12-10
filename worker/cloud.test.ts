@@ -1,0 +1,158 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import worker, { PublishedWork, WorkspaceStore } from './index';import type { ObjectStorage } from './cloud';
+import { ProjectKind } from '../src/types';
+
+const origin = 'https://atoms-mini.example';
+const allow = { limit: async () => ({ success: true }) };
+const id = 'ad4a4adf-ab04-4ec2-b4e0-83d08facc770';
+const credential = () => Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('base64url');
+
+test('cloud routes have isolated write switches and do not depend on the model key', async () => {
+  const response = await worker.fetch(new Request(`${origin}/api/workspace/projects/${id}`, {
+    method: 'PUT',
+    headers: { Origin: origin, 'Content-Type': 'application/json', Authorization: 'Bearer ' + credential() },
+    body: JSON.stringify({
+      baseRevision: 0, revision: 1, mutationId: id,
+      project: {
+        id, title: '', kind: ProjectKind.Replay, updated: 1, currentId: null,
+        data: null, dataRevision: 0, versions: [], messages: [], runs: [],
+      },
+    }),
+  }), {});
+  assert.equal(response.status, 503);
+  assert.equal((await response.json()).code, 'writes_disabled');
+
+  const publication = await worker.fetch(new Request(`${origin}/api/works`, {
+    method: 'POST',
+    headers: { Origin: origin, 'Content-Type': 'application/json', 'Idempotency-Key': id },
+    body: JSON.stringify({ title: '作品', html: '<!doctype html><main>发布</main>', data: null }),
+  }), { PUBLISHING_ENABLED: 'true', PUBLISH_WRITE_RATE_LIMIT: allow });
+  assert.equal(publication.status, 503);
+  assert.equal((await publication.json()).code, 'service_unavailable');
+});
+
+function namespace(make: (state: { storage: ObjectStorage }) => { fetch(request: Request): Promise<Response> }) {
+  const objects = new Map<object, ReturnType<typeof make>>();
+  const ids = new Map<string, object>();
+  return {
+    idFromName(name: string): object {
+      const existing = ids.get(name);
+      if (existing) return existing;
+      const id = {};
+      ids.set(name, id);
+      return id;
+    },
+    get(id: object) {
+      const existing = objects.get(id);
+      if (existing) return existing;
+      const records = new Map<string, unknown>();
+      const storage: ObjectStorage = {
+        async get<T>(key: string) { return records.get(key) as T | undefined; },
+        async put<T>(key: string, value: T) { records.set(key, structuredClone(value)); },
+        async transaction<T>(action: (transaction: Pick<ObjectStorage, 'get' | 'put'>) => Promise<T>) { return action(storage); },
+        async list<T>({ prefix, startAfter, limit }: { prefix: string; startAfter?: string; limit: number }) {
+          return new Map(Array.from(records.keys()).sort()
+            .filter((key) => key.startsWith(prefix) && (!startAfter || key > startAfter))
+            .slice(0, limit).map((key) => [key, records.get(key) as T]));
+        },
+      };
+      const object = make({ storage });
+      objects.set(id, object);
+      return object;
+    },
+  };
+}
+
+test('workspace Cas retains latest project, accepts retries and isolates anonymous scopes', async () => {
+  const env = {
+    WORKSPACE_SYNC_ENABLED: 'true',
+    WORKSPACE_STORE: namespace((state) => new WorkspaceStore(state)),
+    WORKSPACE_WRITE_RATE_LIMIT: allow,
+    WORKSPACE_IP_RATE_LIMIT: allow,
+  };
+  const bearer = credential();
+  const project = {
+    id, title: '项目', kind: ProjectKind.Real, updated: 1, currentId: null,
+    data: { rows: [1] }, dataRevision: 0, versions: [], messages: [], runs: [],
+  };
+  const first = { baseRevision: 0, revision: 1, mutationId: crypto.randomUUID(), project };
+  const next = { baseRevision: 1, revision: 2, mutationId: crypto.randomUUID(), project: { ...project, data: { rows: [2] } } };
+  const base = origin + '/api/workspace/projects';
+  const put = (value: unknown) => worker.fetch(new Request(base + '/' + id, {
+    method: 'PUT',
+    headers: { Origin: origin, 'Content-Type': 'application/json', Authorization: 'Bearer ' + bearer },
+    body: JSON.stringify(value),
+  }), env);
+  const auth = { Authorization: 'Bearer ' + bearer };
+  assert.equal((await put(first)).status, 200);
+  assert.equal((await put(next)).status, 200);
+  assert.deepEqual(await (await put(next)).json(), { revision: 2, mutationId: next.mutationId });
+  assert.equal((await put(first)).status, 409);
+  assert.equal((await put({ ...next, revision: 3, baseRevision: 1 })).status, 409);
+  assert.equal((await put({ ...next, revision: 3, baseRevision: 2, project: { ...project, title: 'x'.repeat(4 * 1024 * 1024) } })).status, 413);
+  assert.deepEqual(await (await worker.fetch(new Request(base, { headers: auth }), env)).json(), {
+    projects: [{ id, revision: 2, mutationId: next.mutationId }], cursor: null,
+  });
+  const item = await worker.fetch(new Request(base + '/' + id, { headers: auth }), { ...env, WORKSPACE_SYNC_ENABLED: 'false' });
+  assert.deepEqual(await item.json(), { revision: 2, mutationId: next.mutationId, project: next.project });
+  const separate = await worker.fetch(new Request(base + '/' + id, { headers: { Authorization: 'Bearer ' + credential() } }), env);
+  assert.equal(separate.status, 404);
+  assert.equal((await worker.fetch(new Request(base), env)).status, 401);
+});
+
+test('published work remains immutable and readable without a workspace credential', async () => {
+  const env = {
+    PUBLISHING_ENABLED: 'true',
+    PUBLISHED_WORKS: namespace((state) => new PublishedWork(state)),
+    PUBLISH_WRITE_RATE_LIMIT: allow,
+  };
+  const work = { title: '作品', html: '<!doctype html><main>分享内容</main>', data: { shared: 1 } };
+  const base = origin + '/api/works';
+  const post = (value: unknown, key = id, site = origin) => worker.fetch(new Request(base, {
+    method: 'POST',
+    headers: { Origin: site, 'Content-Type': 'application/json', 'Idempotency-Key': key },
+    body: JSON.stringify(value),
+  }), env);
+  assert.equal((await post({ ...work, project: 'private only' })).status, 400);
+  assert.equal((await post(work, id, 'https://unrelated.example')).status, 403);
+  const created = await post(work);
+  assert.equal(created.status, 201);
+  assert.deepEqual(await created.json(), { id });
+  assert.deepEqual(await (await post(work)).json(), { id });
+  assert.equal((await post({ ...work, data: { shared: 2 } })).status, 409);
+  assert.equal((await post({ ...work, data: 'x'.repeat(64 * 1024) }, crypto.randomUUID())).status, 413);
+  const incoming = new Request(base + '/' + id);
+  const published = await worker.fetch(incoming, { ...env, PUBLISHING_ENABLED: 'false' });
+  assert.match(published.headers.get('Content-Type') ?? '', /^application\/json/);
+  assert.equal(published.headers.get('Cache-Control'), 'no-store');
+  assert.deepEqual(await published.json(), work);
+  assert.equal((await worker.fetch(incoming, { ...env, PUBLISHED_WORKS_BLOCKED_IDS: id })).status, 404);
+});
+
+test('workspace IP write limit is independent of per-workspace and publishing limits', async (t) => {
+  const scope = t.mock.fn(async () => ({ success: true }));
+  const env = {
+    WORKSPACE_SYNC_ENABLED: 'true',
+    WORKSPACE_STORE: namespace((state) => new WorkspaceStore(state)),
+    WORKSPACE_WRITE_RATE_LIMIT: { limit: scope },
+    WORKSPACE_IP_RATE_LIMIT: { limit: async () => ({ success: false }) },
+    PUBLISHING_ENABLED: 'true',
+    PUBLISHED_WORKS: namespace((state) => new PublishedWork(state)),
+    PUBLISH_WRITE_RATE_LIMIT: allow,
+  };
+  const response = await worker.fetch(new Request(origin + '/api/workspace/projects/' + id, {
+    method: 'PUT',
+    headers: { Origin: origin, 'Content-Type': 'application/json', Authorization: 'Bearer ' + credential() },
+    body: '{}',
+  }), env);
+  assert.equal(scope.mock.callCount(), 0);
+  assert.equal(response.status, 429);
+  assert.equal(response.headers.get('Retry-After'), '60');
+  const publish = await worker.fetch(new Request(origin + '/api/works', {
+    method: 'POST',
+    headers: { Origin: origin, 'Content-Type': 'application/json', 'Idempotency-Key': id },
+    body: JSON.stringify({ title: '作品', html: '<!doctype html><main>发布</main>', data: null }),
+  }), env);
+  assert.equal(publish.status, 201);
+});

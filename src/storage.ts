@@ -1,3 +1,4 @@
+import { WORKSPACE_REQUEST_LIMIT, type WorkspaceProject, type WorkspaceRevision } from './cloudProtocol';
 import type { DataValue } from './preview';
 import type { Artifact, Candidate, Metrics } from './types';
 import { ProjectKind, RunStatus } from './types';
@@ -9,6 +10,7 @@ export enum StorageError {
   Busy = 'busy',
   Missing = 'missing',
   SaveFailed = 'save_failed',
+  CloudTooLarge = 'payload_too_large',
 }
 
 export type Version = {
@@ -43,21 +45,43 @@ export type Project = {
   messages: { speaker: 'user' | 'assistant'; text: string; runId: string }[];
 };
 
+type CloudWrite = WorkspaceRevision & { body: string };
+type CloudState = WorkspaceRevision & { id: string; confirmedRevision: number; upload?: CloudWrite };
+
 const storeName = 'projects';
+const cloudStoreName = 'cloudProjects';
+const projectEvents = new EventTarget();
+
+export function onProjectChange(listener: (id: string) => void): () => void {
+  const receive = (event: Event) => listener((event as CustomEvent<string>).detail);
+  projectEvents.addEventListener('stored', receive);
+  return () => projectEvents.removeEventListener('stored', receive);
+}
+
+function projectChanged(id: string): void {
+  projectEvents.dispatchEvent(new CustomEvent('stored', { detail: id }));
+}
 // 无 Web Locks 的浏览器也要覆盖两路顺序生成、一次修复与启动校验的最大时长。
 const leaseMs = 7 * 60_000;
 let connection: Promise<IDBDatabase> | undefined;
 
 function open(): Promise<IDBDatabase> {
   connection ??= new Promise((resolve, reject) => {
-    const request = indexedDB.open('atoms-mini', 1);
-    request.onupgradeneeded = () => request.result.createObjectStore(storeName, { keyPath: 'id' });
+    const request = indexedDB.open('atoms-mini', 2);
+    request.onupgradeneeded = (event) => {
+      if (event.oldVersion === 0) request.result.createObjectStore(storeName, { keyPath: 'id' });
+      request.result.createObjectStore(cloudStoreName, { keyPath: 'id' });
+    };
     request.onsuccess = () => {
       request.result.onversionchange = () => {
         request.result.close();
         connection = undefined;
       };
       resolve(request.result);
+    };
+    request.onblocked = () => {
+      connection = undefined;
+      reject(new Error(StorageError.SaveFailed));
     };
     request.onerror = () => {
       connection = undefined;
@@ -77,31 +101,54 @@ async function query<T>(operation: (store: IDBObjectStore) => IDBRequest<T>, mod
   });
 }
 
-// 读取、校验和写入使用同一个事务。并发标签页不会读到相同的可写修订号。
-async function modify<T>(id: string, change: (project: Project) => T): Promise<T> {
-  const db = await open();
+function requestValue<T>(request: IDBRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => {
-    const transaction = db.transaction(storeName, 'readwrite');
-    const store = transaction.objectStore(storeName);
-    const request = store.get(id);
-    let value: T;
-    let failure: unknown;
-    request.onsuccess = () => {
-      try {
-        const project = request.result as Project | undefined;
-        if (!project) throw new Error(StorageError.Missing);
-        value = change(project);
-        project.updated = Date.now();
-        store.put(project);
-      } catch (error) {
-        // IndexedDB 同步错误和事务中止均走同一保存失败入口。
-        failure = error instanceof DOMException ? undefined : error;
-        transaction.abort();
-      }
-    };
-    transaction.oncomplete = () => resolve(value);
-    transaction.onabort = () => reject(failure ?? new Error(StorageError.SaveFailed));
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(new Error(StorageError.SaveFailed));
   });
+}
+
+// 项目、修订号和待发送快照共享本地事务，标签页切换时不会丢失待同步编辑。
+async function projectTransaction<T>(
+  action: (projects: IDBObjectStore, cloud: IDBObjectStore) => Promise<T>,
+): Promise<T> {
+  const db = await open();
+  const transaction = db.transaction([storeName, cloudStoreName], 'readwrite');
+  const completed = new Promise<void>((resolve, reject) => {
+    transaction.oncomplete = () => resolve();
+    transaction.onabort = () => reject(new Error(StorageError.SaveFailed));
+  });
+  try {
+    const [result] = await Promise.all([action(transaction.objectStore(storeName), transaction.objectStore(cloudStoreName)), completed]);
+    return result;
+  } catch (failure) {
+    try { transaction.abort(); } catch { /* 同一个事务可能已经中止。 */ }
+    throw failure instanceof DOMException ? new Error(StorageError.SaveFailed) : failure;
+  }
+}
+
+function initialCloudState(id: string): CloudState {
+  return { id, revision: 1, mutationId: crypto.randomUUID(), confirmedRevision: 0 };
+}
+
+async function modify<T>(id: string, change: (project: Project) => T): Promise<T> {
+  const result = await projectTransaction(async (projects, cloud) => {
+    const [project, saved] = await Promise.all([
+      requestValue<Project | undefined>(projects.get(id)),
+      requestValue<CloudState | undefined>(cloud.get(id)),
+    ]);
+    if (!project) throw new Error(StorageError.Missing);
+    const value = change(project);
+    project.updated = Date.now();
+    const state = saved
+      ? { ...saved, revision: saved.revision + 1, mutationId: crypto.randomUUID() }
+      : initialCloudState(id);
+    await requestValue(projects.put(project));
+    await requestValue(cloud.put(state));
+    return value;
+  });
+  projectChanged(id);
+  return result;
 }
 
 export async function listProjects(): Promise<Project[]> {
@@ -128,7 +175,11 @@ export async function createProject(kind: ProjectKind, title = ''): Promise<Proj
     messages: [],
     runs: [],
   };
-  await query((store) => store.add(project), 'readwrite');
+  await projectTransaction(async (projects, cloud) => {
+    await requestValue(projects.add(project));
+    await requestValue(cloud.add(initialCloudState(project.id)));
+  });
+  projectChanged(project.id);
   return project;
 }
 
@@ -226,5 +277,92 @@ export function saveBusinessData(id: string, versionId: string, revision: number
     project.data = data;
     project.dataRevision += 1;
     return project;
+  });
+}
+
+export async function listProjectIds(): Promise<string[]> {
+  return (await query((store) => store.getAllKeys())) as string[];
+}
+
+export async function localCloudState(id: string): Promise<WorkspaceRevision | undefined> {
+  const database = await open();
+  const tx = database.transaction(cloudStoreName, 'readonly');
+  const saved = await requestValue<CloudState | undefined>(tx.objectStore(cloudStoreName).get(id));
+  return saved?.confirmedRevision === saved?.revision ? saved : undefined;
+}
+
+export function prepareCloudWrite(id: string): Promise<CloudWrite | undefined> {
+  return projectTransaction(async (projects, cloud) => {
+    const [project, stored] = await Promise.all([
+      requestValue<Project | undefined>(projects.get(id)),
+      requestValue<CloudState | undefined>(cloud.get(id)),
+    ]);
+    if (!project) return undefined;
+    const state = stored ?? initialCloudState(id);
+    if (!stored) await requestValue(cloud.put(state));
+    if (state.confirmedRevision === state.revision) return undefined;
+    if (state.upload) return state.upload;
+    const { revision, mutationId } = state;
+    const body = JSON.stringify({ baseRevision: state.confirmedRevision, revision, mutationId, project });
+    if (new TextEncoder().encode(body).byteLength > WORKSPACE_REQUEST_LIMIT) throw new Error(StorageError.CloudTooLarge);
+    // 请求或回执丢失时先重传完全相同的快照，后续本地编辑保留在项目库等待下一轮。
+    const upload = { revision, mutationId, body };
+    await requestValue(cloud.put({ ...state, upload } satisfies CloudState));
+    return upload;
+  });
+}
+
+export function confirmCloudWrite(id: string, ack: WorkspaceRevision): Promise<boolean> {
+  return projectTransaction(async (_projects, cloud) => {
+    const state = await requestValue<CloudState | undefined>(cloud.get(id));
+    if (!state) return false;
+    if (state.upload?.revision === ack.revision && state.upload.mutationId === ack.mutationId) {
+      state.confirmedRevision = ack.revision;
+      delete state.upload;
+      await requestValue(cloud.put(state));
+    }
+    return state.confirmedRevision === state.revision;
+  });
+}
+
+function confirmedState(snapshot: WorkspaceProject): CloudState {
+  return {
+    id: snapshot.project.id,
+    revision: snapshot.revision,
+    confirmedRevision: snapshot.revision,
+    mutationId: snapshot.mutationId,
+  };
+}
+
+export function applyCloudProject(snapshot: WorkspaceProject): Promise<boolean> {
+  return projectTransaction(async (projects, cloud) => {
+    const id = snapshot.project.id;
+    const [local, state] = await Promise.all([
+      requestValue<Project | undefined>(projects.get(id)),
+      requestValue<CloudState | undefined>(cloud.get(id)),
+    ]);
+    // 已有未确认的本地编辑只走显式冲突处理，普通拉取不会覆盖它。
+    if (local && (!state || state.confirmedRevision !== state.revision || state.revision >= snapshot.revision)) return false;
+    await requestValue(projects.put(snapshot.project));
+    await requestValue(cloud.put(confirmedState(snapshot)));
+    return true;
+  });
+}
+
+export function resolveCloudConflict(snapshot: WorkspaceProject): Promise<string | undefined> {
+  return projectTransaction(async (projects, cloud) => {
+    const id = snapshot.project.id;
+    const [local, state] = await Promise.all([
+      requestValue<Project | undefined>(projects.get(id)),
+      requestValue<CloudState | undefined>(cloud.get(id)),
+    ]);
+    if (!local || (state && state.revision === state.confirmedRevision)) return undefined;
+    if (local.runs.at(-1)?.status === RunStatus.Running) throw new Error(StorageError.Busy);
+    const copy = { ...local, id: crypto.randomUUID(), updated: Date.now() };
+    await requestValue(projects.put(snapshot.project));
+    await requestValue(cloud.put(confirmedState(snapshot)));
+    await requestValue(projects.add(copy));
+    await requestValue(cloud.add(initialCloudState(copy.id)));
+    return copy.id;
   });
 }

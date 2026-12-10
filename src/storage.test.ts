@@ -58,3 +58,48 @@ test('an explicitly retried local artifact may resume its run if no replacement 
   await assert.rejects(resumePendingRun(project.id, abandoned.id), /conflict/);
   assert.equal((await readProject(project.id)).runs.at(-1)?.id, replacement.id);
 });
+
+test('cloud outbox preserves the in-flight revision across a newer local edit and duplicate ack', async () => {
+  const cloud = await import('./storage');
+  const project = await cloud.createProject(ProjectKind.Real, 'Outbox');
+  const first = await cloud.prepareCloudWrite(project.id);
+  assert.ok(first);
+  const run = await cloud.startRun(project.id, 'Offline edit');
+  const repeat = await cloud.prepareCloudWrite(project.id);
+  assert.deepEqual(repeat, first);
+  assert.equal(await cloud.confirmCloudWrite(project.id, first), false);
+  assert.equal(await cloud.confirmCloudWrite(project.id, first), false);
+  const second = await cloud.prepareCloudWrite(project.id);
+  assert.ok(second);
+  assert.equal(second.revision, first.revision + 1);
+  assert.equal(JSON.parse(second.body).baseRevision, first.revision);
+  assert.equal(JSON.parse(second.body).project.runs[0].id, run.id);
+  assert.equal(await cloud.confirmCloudWrite(project.id, second), true);
+  assert.equal(await cloud.prepareCloudWrite(project.id), undefined);
+});
+
+test('remote restore keeps dirty local edits and retains them when resolving as a copy', async () => {
+  const cloud = await import('./storage');
+  const project = await cloud.createProject(ProjectKind.Real, 'Local source');
+  const remote = { revision: 8, mutationId: crypto.randomUUID(), project: { ...project, title: 'Remote', data: { visible: true } } };
+  assert.equal(await cloud.applyCloudProject(remote), false);
+  const duplicate = await cloud.resolveCloudConflict(remote);
+  assert.ok(duplicate);
+  assert.notEqual(duplicate, project.id);
+  assert.equal((await cloud.readProject(duplicate)).title, 'Local source');
+  assert.equal((await cloud.readProject(project.id)).title, 'Remote');
+  assert.equal(await cloud.resolveCloudConflict(remote), undefined);
+  assert.equal(await cloud.prepareCloudWrite(project.id), undefined);
+  assert.ok(await cloud.prepareCloudWrite(duplicate));
+});
+
+test('cloud size rejection keeps the complete local project', async () => {
+  const cloud = await import('./storage');
+  const project = await cloud.createProject(ProjectKind.Real, 'Oversized');
+  const run = await cloud.startRun(project.id, 'Too large');
+  await cloud.commitVersion(project.id, run.id, { ...artifact, html: 'x'.repeat(4 * 1024 * 1024) }, 0, {
+    model: 'test', elapsedMs: 1, checks: 3,
+  });
+  await assert.rejects(cloud.prepareCloudWrite(project.id), /payload_too_large/);
+  assert.equal((await cloud.readProject(project.id)).versions[0].artifact.html.length, 4 * 1024 * 1024);
+});

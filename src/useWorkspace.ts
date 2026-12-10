@@ -11,6 +11,7 @@ import type { Project, Run, Version } from './storage';
 import { Direction, ProjectKind, RunStatus } from './types';
 import type { Candidate, Result } from './types';
 import { t } from './copy';
+import { CloudErrorCode, CloudRequestError, CloudSyncStatus, workspaceCloud, type SyncState } from './cloudWorkspace';
 
 export type Health = {
   ok: true;
@@ -44,6 +45,10 @@ export function useWorkspace() {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [activity, setActivity] = useState<Activity | null>(null);
+  const [cloudStates, setCloudStates] = useState<ReadonlyMap<string, SyncState>>(() => new Map());
+  const [cloudReloads, setCloudReloads] = useState<ReadonlyMap<string, number>>(() => new Map());
+  const [cloudRestoreFailed, setCloudRestoreFailed] = useState(false);
+  const cloud = useRef<ReturnType<typeof workspaceCloud> | null>(null);
   const [pendingSaves, setPendingSaves] = useState<ReadonlyMap<string, Attempt>>(() => new Map());
   const inFlight = useRef<AbortController | null>(null);
   const deferredSaves = useRef(new Map<string, Attempt>());
@@ -63,16 +68,38 @@ export function useWorkspace() {
       // 导航事件负责切换项目，迟到的读取或恢复失败只属于发起读取时的页面。
       const isCurrentLoad = () => alive && sequence === loadSequence && id === projectLocation();
       try {
-        if (id && !inFlight.current) {
-          await readRecoverableProject(id, deferredSaves.current.get(id)?.runId);
+        const local = await listProjects();
+        if (!isCurrentLoad()) return;
+        setProjects(local);
+        if (!id || inFlight.current) return;
+        if (!local.some((project) => project.id === id) && navigator.onLine) {
+          await sync.restore(id);
         }
         if (!isCurrentLoad()) return;
+        await readRecoverableProject(id, deferredSaves.current.get(id)?.runId);
         const current = await listProjects();
-        if (isCurrentLoad()) setProjects(current);
+        if (isCurrentLoad()) {
+          setError((error) => error === StorageError.Missing ? '' : error);
+          setProjects(current);
+        }
       } catch (failure) {
         if (isCurrentLoad()) setError(errorCode(failure));
       }
     }
+    const sync = workspaceCloud({
+      state(id, status) {
+        if (alive) setCloudStates((current) => new Map(current).set(id, status));
+      },
+      restored(id) {
+        if (!alive) return;
+        setCloudReloads((current) => new Map(current).set(id, (current.get(id) ?? 0) + 1));
+        void loadProjects();
+      },
+      restoreFailed(failed) {
+        if (alive) setCloudRestoreFailed(failed);
+      },
+    });
+    cloud.current = sync;
     function routeChanged() {
       setError('');
       setDraft('');
@@ -81,7 +108,10 @@ export function useWorkspace() {
     }
     function connectionChanged() {
       setOnline(navigator.onLine);
-      if (navigator.onLine) void loadHealth();
+      if (navigator.onLine) {
+        void loadHealth();
+        sync.refresh();
+      }
     }
     async function loadHealth() {
       try {
@@ -92,20 +122,27 @@ export function useWorkspace() {
         if (alive) setHealth(null);
       }
     }
+    function focused() {
+      void loadProjects();
+      sync.refresh();
+    }
     function terminate() {
       inFlight.current?.abort();
     }
     void loadProjects();
     void loadHealth();
     window.addEventListener('hashchange', routeChanged);
-    window.addEventListener('focus', loadProjects);
+    sync.refresh();
+    window.addEventListener('focus', focused);
     window.addEventListener('online', connectionChanged);
     window.addEventListener('offline', connectionChanged);
     window.addEventListener('pagehide', terminate);
     return () => {
       alive = false;
       window.removeEventListener('hashchange', routeChanged);
-      window.removeEventListener('focus', loadProjects);
+      sync.dispose();
+      cloud.current = null;
+      window.removeEventListener('focus', focused);
       window.removeEventListener('online', connectionChanged);
       window.removeEventListener('offline', connectionChanged);
       window.removeEventListener('pagehide', terminate);
@@ -297,8 +334,22 @@ export function useWorkspace() {
     }
   }
 
+  async function resolveCloud(id: string) {
+    try {
+      await cloud.current?.resolve(id);
+    } catch (failure) {
+      const error = failure instanceof CloudRequestError ? failure.code : CloudErrorCode.Unavailable;
+      setCloudStates((current) => new Map(current).set(id, { status: CloudSyncStatus.Conflict, error }));
+    }
+  }
+
   return {
     project, projects, projectId, health, online, busy, activity, error, draft, setDraft, save,
+    cloudState: projectId ? cloudStates.get(projectId) : undefined,
+    cloudReload: projectId ? cloudReloads.get(projectId) ?? 0 : 0,
+    cloudRestoreFailed,
+    retryCloud: (id?: string) => id ? cloud.current?.retry(id) : cloud.current?.refresh(),
+    resolveCloud,
     open: goToProject, openReplay, generate, choose, discardCompare, restore,
     pending: !!pending,
     retrySave, discardSave,
