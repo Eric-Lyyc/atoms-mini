@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { PLAN_REQUEST_MAX_BYTES } from '../src/planProtocol';
 import worker from './index';
 
 const origin = 'https://atoms-mini.example';
@@ -106,7 +107,7 @@ test('planning validates byte boundaries and submitted options before its indepe
     post('plan', { action: 'discover', answers: [] }),
   ];
   for (const request of invalid) assert.equal((await worker.fetch(request, target)).status, 400);
-  const huge = await worker.fetch(post('plan', { action: 'discover', prompt: '中'.repeat(23_000) }, { 'Content-Length': '12' }), target);
+  const huge = await worker.fetch(post('plan', { action: 'discover', prompt: '中'.repeat(PLAN_REQUEST_MAX_BYTES / 3) }, { 'Content-Length': '12' }), target);
   assert.equal(huge.status, 413);
   assert.equal(planLimit.mock.callCount(), 0);
 

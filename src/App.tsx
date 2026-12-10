@@ -461,7 +461,8 @@ export function App() {
   const [mobile, setMobile] = useState(MobilePane.Chat);
   const project = state.project;
   const compare = project?.runs.at(-1)?.status === RunStatus.Comparing;
-  const activePlanId = state.plan?.phase === PlanPhase.Built ? undefined : state.plan?.id;
+  const activePlanId = state.plan && state.plan.phase !== PlanPhase.Built && state.plan.base === project?.currentId
+    ? state.plan.id : undefined;
   useEffect(() => {
     setViewing(activePlanId && !compare ? View.Plan : View.Preview);
     setMobile(activePlanId || project?.currentId || compare ? MobilePane.Stage : MobilePane.Chat);

@@ -35,7 +35,7 @@ npm run dev -- --local --ip 127.0.0.1 --port 48214 \
 
 ## 发布到 Cloudflare Workers
 
-合并改动后，从同步过的 `main` 执行生产部署。
+每次功能验收通过后，将改动合入 GitHub 的 `main`。GitHub 仓库默认分支设为 `main`。生产部署从干净且与远端 `main` 当前提交一致的工作树执行。部署命令会在构建前核对分支、工作树和远端提交，已被 Git 忽略的本地配置可以保留。
 
 ```bash
 git switch main

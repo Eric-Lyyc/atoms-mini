@@ -14,10 +14,13 @@ export enum PlanResultKind {
 }
 
 export const MAX_GENERATION_REQUEST_BYTES = 192 * 1024;
-export const PLAN_REQUEST_MAX_BYTES = 64 * 1024;
-export const PLAN_OUTPUT_MAX_BYTES = 24 * 1024;
+export const MAX_GENERATION_SOURCE_BYTES = 96 * 1024;
+// 上限覆盖所有合法字段的 JSON 转义，并为构建时再次转义方案与已有 HTML 留出预算。
+export const MAX_PLAN_GENERATION_REQUEST_BYTES = 1024 * 1024;
+export const PLAN_REQUEST_MAX_BYTES = 96 * 1024;
+export const PLAN_OUTPUT_MAX_BYTES = 32 * 1024;
 export const PLAN_MAX_PROMPT_LENGTH = 4_000;
-export const PLAN_BRIEF_MAX_LENGTH = 6_000;
+export const PLAN_BRIEF_MAX_LENGTH = 56 * 1024;
 export const PLAN_MAX_FEEDBACK_LENGTH = 1_000;
 export const PLAN_MAX_OTHER_LENGTH = 300;
 export const PLAN_MAX_SUMMARY_LENGTH = 1_500;

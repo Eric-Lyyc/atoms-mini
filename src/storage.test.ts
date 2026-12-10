@@ -1,7 +1,10 @@
 import 'fake-indexeddb/auto';
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { PlanQuestionKind, PlanResultKind } from './planProtocol';
+import {
+  MAX_GENERATION_SOURCE_BYTES, MAX_GENERATION_REQUEST_BYTES, PLAN_MAX_FEEDBACK_LENGTH, PLAN_MAX_OTHER_LENGTH,
+  PLAN_MAX_PROMPT_LENGTH, PLAN_MAX_SUMMARY_LENGTH, PlanQuestionKind, PlanResultKind,
+} from './planProtocol';
 import { PlanPhase, planRequest } from './projectPlan';
 import {
   createProject, startRun, readProject, saveBusinessData, commitVersion, finishRun,
@@ -166,7 +169,7 @@ test('plan can be approved exactly once for the visible proposal and current pro
   const plan = { title: 'Counter', overview: 'Count items', decisions: ['Use one counter'], steps: ['Add buttons'], acceptance: ['Count changes'] };
   const reviewed = await store.resolvePlanRequest(project.id, waiting.plan.id, request.id, { type: PlanResultKind.Plan, plan });
   assert.ok(reviewed.plan?.token);
-  await assert.rejects(store.approvePlan(project.id, reviewed.plan.id, 'stale token'), /plan_stale/);
+  await assert.rejects(store.approvePlan(project.id, reviewed.plan.id, 'stale token'), /plan_changed/);
   assert.equal((await store.readProject(project.id)).runs.length, 0);
   const approvals = await Promise.allSettled([
     store.approvePlan(project.id, reviewed.plan.id, reviewed.plan.token),
@@ -211,10 +214,10 @@ test('plan drafts retain normalized answers through errors and freeze them only 
     }],
   });
   assert.equal(input.plan?.phase, PlanPhase.Questions);
-  await store.updatePlanAnswers(project.id, planId, { answer: { questionId: 'formats', optionIds: ['csv'], other: ' Offline ' } });
-  await assert.rejects(store.requestNextPlan(project.id, planId, { skipAll: false }), /plan_answers_needed/);
-  await store.updatePlanAnswers(project.id, planId, { answer: { questionId: 'medium', optionIds: [], skipped: true } });
-  const proposal = await store.requestNextPlan(project.id, planId, { skipAll: false });
+  await store.updatePlanAnswers(project.id, planId, { revision: 0, answer: { questionId: 'formats', optionIds: ['csv'], other: ' Offline ' } });
+  await assert.rejects(store.requestNextPlan(project.id, planId, { skipAll: false, revision: 1 }), /plan_answers_needed/);
+  await store.updatePlanAnswers(project.id, planId, { revision: 1, answer: { questionId: 'medium', optionIds: [], skipped: true } });
+  const proposal = await store.requestNextPlan(project.id, planId, { skipAll: false, revision: 2 });
   assert.ok(proposal.plan?.request);
   const initialRequest = proposal.plan.request.id;
   assert.deepEqual(planRequest(proposal.plan).answers?.map((answer) => answer.other), ['Offline', undefined]);
@@ -241,4 +244,170 @@ test('plan drafts retain normalized answers through errors and freeze them only 
   assert.equal(recovered.plan?.error, RunStatus.Interrupted);
   assert.notEqual(recovered.plan?.token, reviewed.plan.token);
   assert.equal(recovered.runs.length, 1);
+});
+
+test('stale tabs cannot write or submit unseen answers or update an unseen proposal', async () => {
+  const store = await import('./storage');
+  const project = await store.createProject(ProjectKind.Real);
+  const initial = await store.startPlan(project.id, 'Build a task board');
+  assert.ok(initial.plan?.request);
+  const id = initial.plan.id;
+  const question = {
+    id: 'scope', prompt: 'Choose a scope', kind: PlanQuestionKind.Single,
+    options: [{ id: 'work', label: 'Work' }, { id: 'private', label: 'Private' }],
+  };
+  await store.resolvePlanRequest(project.id, id, initial.plan.request.id, { type: PlanResultKind.Questions, questions: [question] });
+  const visible = await store.updatePlanAnswers(project.id, id, { answer: { questionId: 'scope', optionIds: ['work'] }, revision: 0 });
+  assert.ok(visible.plan);
+  await store.updatePlanAnswers(project.id, id, { answer: { questionId: 'scope', optionIds: ['private'] }, revision: visible.plan.answersRevision ?? 0 });
+  await assert.rejects(store.updatePlanAnswers(project.id, id, { index: 0, revision: visible.plan.answersRevision ?? 0 }), /plan_changed/);
+  await assert.rejects(store.requestNextPlan(project.id, id, { skipAll: false, revision: visible.plan.answersRevision ?? 0 }), /plan_changed/);
+  const latest = await store.readProject(project.id);
+  assert.equal(latest.plan?.answers[0].optionIds[0], 'private');
+  const sent = await store.requestNextPlan(project.id, id, { skipAll: false, revision: latest.plan?.answersRevision ?? 0 });
+  assert.ok(sent.plan?.request);
+  const proposal = { title: 'Task Board', overview: 'Private tasks', decisions: ['Private data'], steps: ['Create list'], acceptance: ['Add a task'] };
+  const oldReview = await store.resolvePlanRequest(project.id, id, sent.plan.request.id, { type: PlanResultKind.Plan, plan: proposal });
+  assert.ok(oldReview.plan?.token);
+  const revised = await store.requestNextPlan(project.id, id, { feedback: 'Keep it simple', token: oldReview.plan.token });
+  assert.ok(revised.plan?.request);
+  const updatedReview = await store.resolvePlanRequest(project.id, id, revised.plan.request.id, {
+    type: PlanResultKind.Plan, plan: { ...proposal, title: 'Updated board' },
+  });
+  assert.ok(updatedReview.plan?.token);
+  await assert.rejects(store.requestNextPlan(project.id, id, { feedback: 'Edit old board', token: oldReview.plan.token }), /plan_changed/);
+  assert.equal((await store.readProject(project.id)).plan?.proposal?.title, 'Updated board');
+});
+
+test('expired plans and builds recover without Web Locks and never start a second request or run automatically', async (t) => {
+  const store = await import('./storage');
+  const start = Date.now();
+  const clock = t.mock.method(Date, 'now', () => start);
+  const project = await store.createProject(ProjectKind.Real);
+  const waiting = await store.startPlan(project.id, 'Build a list');
+  assert.ok(waiting.plan?.request);
+  const id = waiting.plan.id;
+  const firstRequest = waiting.plan.request.id;
+  await assert.rejects(store.startPlan(project.id, 'Replace active request'), /busy/);
+  await assert.rejects(store.requestNextPlan(project.id, id, { retry: firstRequest }), /busy/);
+  clock.mock.mockImplementation(() => start + 180_000);
+  const expired = await store.readRecoverableProject(project.id);
+  assert.equal(expired.plan?.phase, PlanPhase.Failed);
+  assert.equal(expired.plan?.request?.id, firstRequest);
+  assert.equal(expired.runs.length, 0);
+  const retried = await store.requestNextPlan(project.id, id, { retry: firstRequest });
+  assert.ok(retried.plan?.request);
+  const plan = { title: 'Task Board', overview: 'Tasks', decisions: ['Private data'], steps: ['Create list'], acceptance: ['Add a task'] };
+  const review = await store.resolvePlanRequest(project.id, id, retried.plan.request.id, { type: PlanResultKind.Plan, plan });
+  assert.ok(review.plan?.token);
+  const built = await store.approvePlan(project.id, id, review.plan.token);
+  assert.equal((await store.readRecoverableProject(project.id)).plan?.phase, PlanPhase.Building);
+  clock.mock.mockImplementation(() => start + 180_000 + 421_000);
+  const recovered = await store.readRecoverableProject(project.id);
+  assert.equal(recovered.plan?.phase, PlanPhase.Review);
+  assert.notEqual(recovered.plan?.token, review.plan.token);
+  assert.equal(recovered.runs.length, 1);
+  assert.equal(recovered.runs[0].id, built.run.id);
+  assert.equal(recovered.runs[0].status, RunStatus.Interrupted);
+});
+
+test('legacy drafts without request leases or answer revisions allow explicit progress', async () => {
+  const store = await import('./storage');
+  const project = await store.createProject(ProjectKind.Real);
+  const waiting = await store.startPlan(project.id, 'Build a counter');
+  assert.ok(waiting.plan?.request);
+  delete waiting.plan.request.expiresAt;
+  const db = await new Promise<IDBDatabase>((resolve, reject) => {
+    const request = indexedDB.open('atoms-mini');
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+  async function saveLegacy(value: typeof waiting) {
+    await new Promise<void>((resolve, reject) => {
+      const transaction = db.transaction('projects', 'readwrite');
+      transaction.objectStore('projects').put(value);
+      transaction.oncomplete = () => resolve();
+      transaction.onabort = () => reject(transaction.error);
+    });
+  }
+  try {
+    await saveLegacy(waiting);
+    const recovered = await store.readRecoverableProject(project.id);
+    assert.equal(recovered.plan?.request?.id, waiting.plan.request.id);
+    const retried = await store.requestNextPlan(project.id, waiting.plan.id, { retry: waiting.plan.request.id });
+    assert.ok(retried.plan?.request?.expiresAt);
+    const questionDraft = await store.resolvePlanRequest(project.id, waiting.plan.id, retried.plan.request.id, {
+      type: PlanResultKind.Questions,
+      questions: [{
+        id: 'style', prompt: 'Which style?', kind: PlanQuestionKind.Single,
+        options: [{ id: 'simple', label: 'Simple' }, { id: 'colorful', label: 'Colorful' }],
+      }],
+    });
+    assert.ok(questionDraft.plan);
+    delete questionDraft.plan.answersRevision;
+    await saveLegacy(questionDraft);
+    const updated = await store.updatePlanAnswers(project.id, waiting.plan.id, {
+      revision: 0, answer: { questionId: 'style', optionIds: ['simple'] },
+    });
+    assert.equal(updated.plan?.answersRevision, 1);
+  } finally {
+    db.close();
+  }
+});
+
+test('the largest valid plan, answers, and feedback fit with a full UTF-8 HTML source', async () => {
+  const store = await import('./storage');
+  const { readPlanRequest } = await import('../worker/plan');
+  const { readGenerationRequest } = await import('../worker/protocol');
+  const denseText = (length: number, prefix = '中') => prefix + '\u0001'.repeat(length - prefix.length);
+  const textList = () => Array.from({ length: 6 }, () => denseText(200));
+  const proposal = { title: denseText(100), overview: denseText(480), decisions: textList(), steps: textList(), acceptance: textList() };
+  const questions = Array.from({ length: 3 }, (_, index) => ({
+    id: 'question' + String(index).padStart(32, '0'), prompt: denseText(180, String(index)), kind: PlanQuestionKind.Multiple,
+    options: Array.from({ length: 6 }, (_, i) => ({ id: 'opt' + String(i).padStart(37, '0'), label: denseText(120, String(i)) })),
+  }));
+  const htmlPrefix = '<html><!--中-->';
+  const htmlSuffix = '</html>';
+  const encoder = new TextEncoder();
+  const html = htmlPrefix + denseText(MAX_GENERATION_SOURCE_BYTES - encoder.encode(htmlPrefix + htmlSuffix).byteLength, '') + htmlSuffix;
+  assert.equal(encoder.encode(html).byteLength, MAX_GENERATION_SOURCE_BYTES);
+  const project = await store.createProject(ProjectKind.Real);
+  const firstRun = await store.startRun(project.id, 'Initial version');
+  await store.commitVersion(project.id, firstRun.id, { ...artifact, html, summary: denseText(PLAN_MAX_SUMMARY_LENGTH) }, 0,
+    { model: 'test', elapsedMs: 0, checks: 3 });
+  const waiting = await store.startPlan(project.id, denseText(PLAN_MAX_PROMPT_LENGTH));
+  assert.ok(waiting.plan?.request);
+  const id = waiting.plan.id;
+  await store.resolvePlanRequest(project.id, id, waiting.plan.request.id, { type: PlanResultKind.Questions, questions });
+  for (const [revision, question] of questions.entries()) {
+    await store.updatePlanAnswers(project.id, id, { revision, answer: {
+      questionId: question.id, optionIds: question.options.map((option) => option.id), other: denseText(PLAN_MAX_OTHER_LENGTH),
+    } });
+  }
+  const proposed = await store.requestNextPlan(project.id, id, { revision: questions.length, skipAll: false });
+  assert.ok(proposed.plan?.request);
+  const reviewed = await store.resolvePlanRequest(project.id, id, proposed.plan.request.id, { type: PlanResultKind.Plan, plan: proposal });
+  assert.ok(reviewed.plan?.token);
+  const feedback = denseText(PLAN_MAX_FEEDBACK_LENGTH);
+  const revised = await store.requestNextPlan(project.id, id, { feedback, token: reviewed.plan.token });
+  assert.ok(revised.plan?.request);
+  const request = (url: string, payload: unknown) => new Request('https://example.com/api/' + url, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+  });
+  const incoming = await readPlanRequest(request('plan', planRequest(revised.plan)));
+  assert.equal(incoming.feedback, feedback);
+  assert.equal(incoming.answers?.[0].optionIds.length, 6);
+  const latest = await store.resolvePlanRequest(project.id, id, revised.plan.request.id, { type: PlanResultKind.Plan, plan: proposal });
+  assert.ok(latest.plan?.token);
+  const approved = await store.approvePlan(project.id, id, latest.plan.token);
+  const build = {
+    requestId: 'approved-max', action: 'iterate', direction: 'single', prompt: approved.run.prompt,
+    html: approved.previous, planBrief: approved.brief,
+  };
+  assert.ok(encoder.encode(JSON.stringify(build)).byteLength > MAX_GENERATION_REQUEST_BYTES);
+  const parsed = await readGenerationRequest(request('generate', build));
+  assert.equal(parsed.html, html);
+  assert.equal(JSON.parse(parsed.planBrief!).feedback, feedback);
+  await assert.rejects(readGenerationRequest(request('generate', { ...build, html: html + '中' })), /payload_too_large/);
+  await assert.rejects(readGenerationRequest(request('generate', { ...build, planBrief: undefined })), /payload_too_large/);
 });

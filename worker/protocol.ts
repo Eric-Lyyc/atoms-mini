@@ -1,4 +1,4 @@
-import { MAX_GENERATION_REQUEST_BYTES, PLAN_BRIEF_MAX_LENGTH, PLAN_MAX_PROMPT_LENGTH } from '../src/planProtocol';
+import { MAX_GENERATION_REQUEST_BYTES, MAX_GENERATION_SOURCE_BYTES, MAX_PLAN_GENERATION_REQUEST_BYTES, PLAN_BRIEF_MAX_LENGTH, PLAN_MAX_PROMPT_LENGTH } from '../src/planProtocol';
 
 export enum GenerationAction {
   Create = 'create',
@@ -67,7 +67,6 @@ export interface GenerationRequest {
   expectedModel?: string;
 }
 
-const MAX_SOURCE_BYTES = 96 * 1024;
 const REQUEST_FIELDS = new Set(['requestId', 'action', 'direction', 'prompt', 'html', 'diagnostic', 'planBrief', 'expectedModel']);
 const REPAIR_DIAGNOSTICS = new Set<unknown>(Object.values(RepairDiagnostic));
 const encoder = new TextEncoder();
@@ -87,6 +86,12 @@ export function mediaType(headers: Headers): string | undefined {
 export async function readRequestJson(
   request: Request | Response, maxBytes = MAX_GENERATION_REQUEST_BYTES, signal?: AbortSignal,
 ): Promise<unknown> {
+  return (await readSizedJson(request, maxBytes, signal)).value;
+}
+
+async function readSizedJson(
+  request: Request | Response, maxBytes: number, signal?: AbortSignal, ordinaryLimit?: number,
+): Promise<{ value: unknown; bytes: number }> {
   const contentLength = request.headers.get('content-length');
   if (contentLength !== null) {
     if (!/^\d+$/.test(contentLength)) throw new GenerationError(ErrorCode.InvalidRequest, 400);
@@ -112,7 +117,17 @@ export async function readRequestJson(
       if (byteCount > maxBytes) throw new GenerationError(ErrorCode.PayloadTooLarge, 413);
       body += decoder.decode(chunk.value, { stream: true });
     }
-    return JSON.parse(body + decoder.decode());
+    const bytes = Math.max(byteCount, Number(contentLength));
+    let value: unknown;
+    try {
+      value = JSON.parse(body + decoder.decode());
+    } catch (error) {
+      if (ordinaryLimit !== undefined && bytes > ordinaryLimit) {
+        throw new GenerationError(ErrorCode.PayloadTooLarge, 413);
+      }
+      throw error;
+    }
+    return { value, bytes };
   } catch (error) {
     void reader.cancel().catch(() => {});
     if (error instanceof GenerationError) throw error;
@@ -127,7 +142,11 @@ export async function readGenerationRequest(request: Request): Promise<Generatio
   if (mediaType(request.headers) !== 'application/json') {
     throw new GenerationError(ErrorCode.InvalidContentType, 415);
   }
-  const body = await readRequestJson(request);
+  const { value: body, bytes } = await readSizedJson(request, MAX_PLAN_GENERATION_REQUEST_BYTES, undefined, MAX_GENERATION_REQUEST_BYTES);
+  // 只有携带方案的构建使用扩大后的预算，常规构建仍沿用原请求上限。
+  if (bytes > MAX_GENERATION_REQUEST_BYTES && (!isRecord(body) || body.planBrief === undefined)) {
+    throw new GenerationError(ErrorCode.PayloadTooLarge, 413);
+  }
   if (!isRecord(body) || typeof body.requestId !== 'string' || !/^[a-zA-Z0-9_-]{1,80}$/.test(body.requestId)) {
     throw new GenerationError(ErrorCode.InvalidRequest, 400);
   }
@@ -150,7 +169,7 @@ export async function readGenerationRequest(request: Request): Promise<Generatio
   ) {
     throw new GenerationError(ErrorCode.InvalidRequest, 400, requestId);
   }
-  if (html !== undefined && encoder.encode(html).byteLength > MAX_SOURCE_BYTES) {
+  if (html !== undefined && encoder.encode(html).byteLength > MAX_GENERATION_SOURCE_BYTES) {
     throw new GenerationError(ErrorCode.PayloadTooLarge, 413, requestId);
   }
   return { requestId, action, direction, prompt: prompt.trim(), html, diagnostic, planBrief, expectedModel };

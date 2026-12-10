@@ -21,9 +21,10 @@ export interface PlanDraft {
   questions: PlanQuestion[];
   answers: PlanAnswer[];
   questionIndex: number;
+  answersRevision?: number;
   proposal?: PlanProposal;
   token?: string;
-  request?: { id: string; action: PlanAction; feedback?: string };
+  request?: { id: string; action: PlanAction; feedback?: string; expiresAt?: number };
   error?: string;
   runId?: string;
 }

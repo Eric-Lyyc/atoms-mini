@@ -7,7 +7,7 @@ import {
   commitVersion, createProject, finishRun, listProjects, projectLock, readProject, readRecoverableProject,
   resumePendingRun, saveBusinessData, saveCandidates, startRun, StorageError,
   deleteLocalProject, isProjectDeleted, onProjectDeletion, startPlan, updatePlanAnswers, requestNextPlan,
-  resolvePlanRequest, approvePlan as approveStoredPlan,
+  resolvePlanRequest, projectRecoveryDeadline, approvePlan as approveStoredPlan,
 } from './storage';
 import type { Project, Run, Version } from './storage';
 import { Direction, ProjectKind, RunStatus } from './types';
@@ -50,6 +50,7 @@ export function useWorkspace() {
   const [online, setOnline] = useState(navigator.onLine);
   const [draft, setDraft] = useState('');
   const [error, setError] = useState('');
+  const [planReconcile, setPlanReconcile] = useState(0);
   const [busy, setBusy] = useState(false);
   const [activity, setActivity] = useState<Activity | null>(null);
   const [cloudStates, setCloudStates] = useState<ReadonlyMap<string, SyncState>>(() => new Map());
@@ -66,10 +67,27 @@ export function useWorkspace() {
   const project = projects.find((item) => item.id === projectId);
   const plan = project?.plan;
   const pending = projectId ? pendingSaves.get(projectId) : undefined;
+  const recoveryDeadline = project && projectRecoveryDeadline(project);
+
+  useEffect(() => {
+    if (!recoveryDeadline || navigator.locks || busy || pending) return;
+    // 页面一直打开也能在持久租约到期后恢复，恢复本身不会发送模型请求。
+    const timer = window.setTimeout(() => cloud.current?.reload(), Math.max(0, recoveryDeadline - Date.now()) + 1);
+    return () => window.clearTimeout(timer);
+  }, [recoveryDeadline, busy, pending, projectId]);
 
   function apply(project: Project) {
     setProjects((current) => deletedProjects.current.has(project.id) ? current :
       [project, ...current.filter((item) => item.id !== project.id)].sort((a, b) => b.updated - a.updated));
+  }
+
+  async function reconcilePlan(id: string | null, code: string): Promise<void> {
+    if (code !== StorageError.PlanChanged || !id || projectLocation() !== id) return;
+    const latest = await readProject(id).catch(() => undefined);
+    if (latest && projectLocation() === id && !deletedProjects.current.has(id)) {
+      apply(latest);
+      setPlanReconcile((value) => value + 1);
+    }
   }
 
   useEffect(() => {
@@ -262,7 +280,9 @@ export function useWorkspace() {
         await execute();
       }
     } catch (failure) {
-      if (projectLocation() === ownerId) setError(controller.signal.aborted ? 'interrupted' : errorCode(failure));
+      const code = controller.signal.aborted ? 'interrupted' : errorCode(failure);
+      await reconcilePlan(ownerId, code);
+      if (projectLocation() === ownerId) setError(code);
     } finally {
       inFlight.current = null;
       inFlightProject.current = null;
@@ -343,7 +363,6 @@ export function useWorkspace() {
     const results = await Promise.all(directions.map(candidate));
     signal.throwIfAborted();
     if (options.raceModels) {
-      if (!results.some((item) => item.result)) throw new GenerationError(results[0]?.error ?? 'invalid_output');
       await persist({ projectId: target.id, runId: run.id, candidates: results, sequential: false }, signal);
       return;
     }
@@ -392,7 +411,7 @@ export function useWorkspace() {
       const target = await openTarget(ProjectKind.Real, project, text.slice(0, 40));
       setOwner(target.id);
       const execute = async () => {
-        const next = await startPlan(target.id, text);
+        const next = await startPlan(target.id, text, !!navigator.locks);
         if (projectLocation() === target.id) setDraft('');
         await sendPlan(next, signal);
       };
@@ -401,12 +420,17 @@ export function useWorkspace() {
     }, project?.id);
   }
 
-  async function editPlan(change: Parameters<typeof updatePlanAnswers>[2]): Promise<void> {
-    if (!project || !plan) return;
+  async function editPlan(change: Parameters<typeof updatePlanAnswers>[2]): Promise<number> {
+    if (!project || !plan) throw new Error(StorageError.PlanStale);
     try {
-      apply(await updatePlanAnswers(project.id, plan.id, change));
+      const updated = await updatePlanAnswers(project.id, plan.id, change);
+      apply(updated);
+      if (projectLocation() === project.id) setError((current) => current === StorageError.PlanChanged ? '' : current);
+      return updated.plan?.answersRevision ?? 0;
     } catch (failure) {
-      if (projectLocation() === project.id) setError(errorCode(failure));
+      const code = errorCode(failure);
+      await reconcilePlan(project.id, code);
+      if (projectLocation() === project.id) setError(code);
       throw failure;
     }
   }
@@ -414,7 +438,7 @@ export function useWorkspace() {
   async function continuePlan(continuation: Parameters<typeof requestNextPlan>[2]): Promise<void> {
     if (!project || !plan || !health?.planningEnabled || !online) return;
     await exclusive(async (signal) => {
-      const next = await requestNextPlan(project.id, plan.id, continuation);
+      const next = await requestNextPlan(project.id, plan.id, continuation, !!navigator.locks);
       await sendPlan(next, signal);
     }, project.id);
   }
@@ -520,11 +544,11 @@ export function useWorkspace() {
 
   return {
     project, projects, projectId, health, online, busy, activity, error, draft, setDraft, save,
-    plan, startPlanning, approvePlan,
-    editPlanAnswer: (answer: PlanAnswer) => editPlan({ answer }),
-    movePlanQuestion: (index: number) => editPlan({ index }),
-    submitPlanAnswers: (skipAll = false) => continuePlan({ skipAll }),
-    revisePlan: (feedback: string) => continuePlan({ feedback }),
+    plan, planReconcile, startPlanning, approvePlan,
+    editPlanAnswer: (answer: PlanAnswer, revision: number) => editPlan({ answer, revision }),
+    movePlanQuestion: (index: number, revision: number) => editPlan({ index, revision }),
+    submitPlanAnswers: (skipAll: boolean, revision: number) => continuePlan({ skipAll, revision }),
+    revisePlan: (feedback: string, token: string) => continuePlan({ feedback, token }),
     retryPlan: () => plan?.request ? continuePlan({ retry: plan.request.id }) : Promise.resolve(),
     cloudState: projectId ? cloudStates.get(projectId) : undefined,
     cloudReload: projectId ? cloudReloads.get(projectId) ?? 0 : 0,

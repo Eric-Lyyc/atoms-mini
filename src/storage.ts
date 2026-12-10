@@ -4,7 +4,7 @@ import type { Artifact, Candidate, Metrics } from './types';
 import { Action, Direction, ProjectKind, RunStatus } from './types';
 import { PlanPhase, planBrief, type PlanDraft } from './projectPlan';
 import {
-  MAX_GENERATION_REQUEST_BYTES, PLAN_BRIEF_MAX_LENGTH, PLAN_MAX_FEEDBACK_LENGTH,
+  MAX_GENERATION_SOURCE_BYTES, MAX_PLAN_GENERATION_REQUEST_BYTES, PLAN_BRIEF_MAX_LENGTH, PLAN_MAX_FEEDBACK_LENGTH,
   PlanAction, PlanResultKind, validatePlanAnswers, type PlanAnswer, type PlanResult,
 } from './planProtocol';
 
@@ -17,6 +17,7 @@ export enum StorageError {
   SaveFailed = 'save_failed',
   CloudTooLarge = 'payload_too_large',
   PlanStale = 'plan_stale',
+  PlanChanged = 'plan_changed',
   PlanTooLarge = 'plan_too_large',
   PlanAnswers = 'plan_answers_needed',
 }
@@ -80,6 +81,8 @@ function projectChanged(id: string): void {
 }
 // 无 Web Locks 的浏览器也要覆盖两路顺序生成、一次修复与启动校验的最大时长。
 const leaseMs = 7 * 60_000;
+// Worker 最长处理 120 秒，此处给请求往返留 5 秒。
+const planRequestLeaseMs = 125_000;
 let connection: Promise<IDBDatabase> | undefined;
 
 function open(): Promise<IDBDatabase> {
@@ -206,7 +209,7 @@ function assertRunIdle(project: Project): void {
   if (previous?.status === RunStatus.Comparing) throw new Error(StorageError.Busy);
   if (previous?.status === RunStatus.Running) {
     if (Date.now() - previous.created < leaseMs) throw new Error(StorageError.Busy);
-    previous.status = RunStatus.Interrupted;
+    endRun(project, previous, RunStatus.Interrupted);
   }
 }
 
@@ -228,23 +231,37 @@ function currentPlan(project: Project, id: string): PlanDraft {
   return draft;
 }
 
-export function startPlan(id: string, prompt: string): Promise<Project> {
+function assertPlanRequestIdle(draft: PlanDraft | undefined, lockHeld: boolean): void {
+  if (!lockHeld && draft?.phase === PlanPhase.Request && (draft.request?.expiresAt ?? 0) > Date.now()) {
+    throw new Error(StorageError.Busy);
+  }
+}
+
+export function startPlan(id: string, prompt: string, lockHeld = false): Promise<Project> {
   return modify(id, (project) => {
     assertRunIdle(project);
+    assertPlanRequestIdle(project.plan, lockHeld);
     const baseline = project.versions.find((version) => version.id === project.currentId);
     project.plan = {
       id: crypto.randomUUID(), prompt, base: project.currentId, existingSummary: baseline?.artifact.summary || undefined,
       phase: PlanPhase.Request, questions: [], answers: [], questionIndex: 0,
-      request: { id: crypto.randomUUID(), action: PlanAction.Discover },
+      request: { id: crypto.randomUUID(), action: PlanAction.Discover, expiresAt: Date.now() + planRequestLeaseMs },
     };
     return project;
   });
 }
 
-export function updatePlanAnswers(id: string, planId: string, change: { answer: PlanAnswer } | { index: number }): Promise<Project> {
+function assertAnswerRevision(draft: PlanDraft, revision: number): void {
+  // 老版草稿缺少修订号，它的初始问答快照视为第 0 版。
+  if (draft.phase !== PlanPhase.Questions || (draft.answersRevision ?? 0) !== revision) {
+    throw new Error(StorageError.PlanChanged);
+  }
+}
+
+export function updatePlanAnswers(id: string, planId: string, change: ({ answer: PlanAnswer } | { index: number }) & { revision: number }): Promise<Project> {
   return modify(id, (project) => {
     const draft = currentPlan(project, planId);
-    if (draft.phase !== PlanPhase.Questions) throw new Error(StorageError.PlanStale);
+    assertAnswerRevision(draft, change.revision);
     if ('answer' in change) {
       const answer = change.answer;
       if (!draft.questions.some((question) => question.id === answer.questionId)) throw new Error(StorageError.PlanStale);
@@ -252,13 +269,14 @@ export function updatePlanAnswers(id: string, planId: string, change: { answer: 
     } else if (change.index >= 0 && change.index < draft.questions.length) {
       draft.questionIndex = change.index;
     }
+    draft.answersRevision = change.revision + 1;
     return project;
   });
 }
 
-type PlanContinuation = { retry: string } | { feedback: string } | { skipAll: boolean };
+type PlanContinuation = { retry: string } | { feedback: string; token: string } | { skipAll: boolean; revision: number };
 
-export function requestNextPlan(id: string, planId: string, continuation: PlanContinuation): Promise<Project> {
+export function requestNextPlan(id: string, planId: string, continuation: PlanContinuation, lockHeld = false): Promise<Project> {
   return modify(id, (project) => {
     const draft = currentPlan(project, planId);
     let action = PlanAction.Propose;
@@ -268,13 +286,16 @@ export function requestNextPlan(id: string, planId: string, continuation: PlanCo
       if (!previous || previous.id !== continuation.retry || (draft.phase !== PlanPhase.Request && draft.phase !== PlanPhase.Failed)) {
         throw new Error(StorageError.PlanStale);
       }
+      assertPlanRequestIdle(draft, lockHeld);
       ({ action, feedback } = previous);
     } else if ('feedback' in continuation) {
-      if (draft.phase !== PlanPhase.Review || !draft.proposal) throw new Error(StorageError.PlanStale);
+      if (draft.phase !== PlanPhase.Review || !draft.proposal || draft.token !== continuation.token) {
+        throw new Error(StorageError.PlanChanged);
+      }
       feedback = continuation.feedback.trim();
       if (!feedback || feedback.length > PLAN_MAX_FEEDBACK_LENGTH) throw new Error(StorageError.PlanTooLarge);
     } else {
-      if (draft.phase !== PlanPhase.Questions) throw new Error(StorageError.PlanStale);
+      assertAnswerRevision(draft, continuation.revision);
       const answers = continuation.skipAll
         ? draft.questions.map(({ id: questionId }) => ({ questionId, optionIds: [], skipped: true }))
         : draft.answers.map((answer) => ({ ...answer, other: answer.other?.trim() || undefined }));
@@ -282,7 +303,7 @@ export function requestNextPlan(id: string, planId: string, continuation: PlanCo
       draft.answers = answers;
     }
     draft.phase = PlanPhase.Request;
-    draft.request = { id: crypto.randomUUID(), action, feedback };
+    draft.request = { id: crypto.randomUUID(), action, feedback, expiresAt: Date.now() + planRequestLeaseMs };
     delete draft.error;
     delete draft.token;
     return project;
@@ -302,6 +323,7 @@ export function resolvePlanRequest(id: string, planId: string, requestId: string
       draft.questions = result.questions;
       draft.answers = [];
       draft.questionIndex = 0;
+      draft.answersRevision = 0;
       delete draft.request;
     } else {
       draft.phase = PlanPhase.Review;
@@ -315,14 +337,16 @@ export function resolvePlanRequest(id: string, planId: string, requestId: string
 export function approvePlan(id: string, planId: string, token: string): Promise<{ run: Run; previous?: string; brief: string }> {
   return modify(id, (project) => {
     const draft = currentPlan(project, planId);
-    if (draft.phase !== PlanPhase.Review || draft.token !== token || !draft.proposal) throw new Error(StorageError.PlanStale);
+    if (draft.phase !== PlanPhase.Review || draft.token !== token || !draft.proposal) throw new Error(StorageError.PlanChanged);
     const brief = planBrief(draft);
     const previous = project.versions.find((version) => version.id === draft.base)?.artifact.html;
     const payload = {
       requestId: crypto.randomUUID(), action: previous ? Action.Iterate : Action.Create,
       direction: Direction.Single, prompt: draft.prompt, html: previous, planBrief: brief,
     };
-    if (brief.length > PLAN_BRIEF_MAX_LENGTH || new TextEncoder().encode(JSON.stringify(payload)).byteLength > MAX_GENERATION_REQUEST_BYTES) {
+    const encoder = new TextEncoder();
+    if (brief.length > PLAN_BRIEF_MAX_LENGTH || (previous && encoder.encode(previous).byteLength > MAX_GENERATION_SOURCE_BYTES) ||
+        encoder.encode(JSON.stringify(payload)).byteLength > MAX_PLAN_GENERATION_REQUEST_BYTES) {
       throw new Error(StorageError.PlanTooLarge);
     }
     // 核对可见方案、冻结输入和创建 Run 在同一个事务内，刷新及双击都无法重复批准。
@@ -335,34 +359,69 @@ export function approvePlan(id: string, planId: string, token: string): Promise<
   });
 }
 
-// 新标签页只在取得同名 Web Lock 后标记中断，避免把另一个窗口仍在运行的任务当成失败。
+function hasPlanRun(project: Project, run: Run | undefined): run is Run {
+  return project.plan?.phase === PlanPhase.Building && run?.status === RunStatus.Running && project.plan.runId === run.id;
+}
+
+export function projectRecoveryDeadline(project: Project): number | undefined {
+  if (project.plan?.phase === PlanPhase.Request) return project.plan.request?.expiresAt;
+  const last = project.runs.at(-1);
+  return hasPlanRun(project, last) ? last.created + leaseMs : undefined;
+}
+
 export async function readRecoverableProject(id: string, localPendingRun?: string): Promise<Project> {
   const project = await readProject(id);
   const last = project.runs.at(-1);
-  if (last?.status !== RunStatus.Running || last.id === localPendingRun || !navigator.locks) return project;
-  return navigator.locks.request(projectLock(id), { ifAvailable: true }, async (lock) => {
-    if (!lock) return readProject(id);
-    await finishRun(id, last.id, RunStatus.Interrupted);
+  const deadline = projectRecoveryDeadline(project);
+  const recover = (checkLease: boolean) => modify(id, (latest) => {
+    if (checkLease && projectRecoveryDeadline(latest) !== deadline) throw new Error(StorageError.Conflict);
+    const draft = latest.plan;
+    if (checkLease && draft?.phase === PlanPhase.Request && draft.request?.id === project.plan?.request?.id) {
+      draft.phase = PlanPhase.Failed;
+      draft.error = RunStatus.Interrupted;
+      return latest;
+    }
+    const current = latest.runs.at(-1);
+    // 到期定时器不能把另一个窗口后来批准的构建标记为中断。
+    if (current?.status !== RunStatus.Running || current.id !== last?.id ||
+        (checkLease && (!hasPlanRun(latest, current) || draft?.id !== project.plan?.id))) {
+      throw new Error(StorageError.Conflict);
+    }
+    endRun(latest, current, RunStatus.Interrupted);
+    return latest;
+  }).catch((error: unknown) => {
+    if (!(error instanceof Error) || error.message !== StorageError.Conflict) throw error;
     return readProject(id);
   });
+  if (!navigator.locks) {
+    if (!deadline || deadline > Date.now() || (hasPlanRun(project, last) && last.id === localPendingRun)) return project;
+    return recover(true);
+  }
+  if (last?.status !== RunStatus.Running || last.id === localPendingRun) return project;
+  // 有 Web Locks 时，以能否取得项目锁来判断原窗口是否仍在工作。
+  return navigator.locks.request(projectLock(id), { ifAvailable: true }, async (lock) => lock ? recover(false) : readProject(id));
 }
 
 export function projectLock(id: string): string {
   return 'atoms-mini:' + id;
 }
 
+function endRun(project: Project, run: Run, status: RunStatus.Failed | RunStatus.Interrupted, error?: string): void {
+  run.status = status;
+  run.error = error;
+  const draft = project.plan;
+  if (draft?.phase === PlanPhase.Building && draft.runId === run.id) {
+    draft.phase = PlanPhase.Review;
+    draft.token = crypto.randomUUID();
+    draft.error = error ?? status;
+  }
+}
+
 export function finishRun(id: string, runId: string, status: RunStatus.Failed | RunStatus.Interrupted, error?: string): Promise<Project> {
   return modify(id, (project) => {
     const run = project.runs.at(-1);
     if (run?.id === runId && (run.status === RunStatus.Running || run.status === RunStatus.Comparing)) {
-      run.status = status;
-      run.error = error;
-      const draft = project.plan;
-      if (draft?.phase === PlanPhase.Building && draft.runId === runId) {
-        draft.phase = PlanPhase.Review;
-        draft.token = crypto.randomUUID();
-        draft.error = error ?? status;
-      }
+      endRun(project, run, status, error);
     }
     return project;
   });

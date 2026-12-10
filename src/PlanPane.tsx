@@ -15,6 +15,7 @@ function Questions({ state, plan, question }: { state: Workspace; plan: PlanDraf
   const [failed, setFailed] = useState(false);
   const name = useId();
   const writes = useRef(Promise.resolve());
+  const revision = useRef(plan.answersRevision ?? 0);
   const multiple = question.kind === PlanQuestionKind.Multiple;
   const last = plan.questionIndex === plan.questions.length - 1;
   const valid = answer.skipped || !!answer.other?.trim() ||
@@ -26,7 +27,9 @@ function Questions({ state, plan, question }: { state: Workspace; plan: PlanDraf
     setAnswer(next);
     setFailed(false);
     // 先落盘当前选择，再允许翻题或提交，避免输入与导航同时发生时提交旧回答。
-    writes.current = writes.current.catch(() => undefined).then(() => state.editPlanAnswer(next));
+    writes.current = writes.current.catch(() => undefined).then(async () => {
+      revision.current = await state.editPlanAnswer(next, revision.current);
+    });
     void writes.current.catch(() => setFailed(true));
   }
 
@@ -38,8 +41,8 @@ function Questions({ state, plan, question }: { state: Workspace; plan: PlanDraf
       else if (!skipAll && failed) edit(answer);
       if (skipAll) await writes.current.catch(() => undefined);
       else await writes.current;
-      if (skipAll || (last && direction > 0)) await state.submitPlanAnswers(skipAll);
-      else await state.movePlanQuestion(plan.questionIndex + direction);
+      if (skipAll || (last && direction > 0)) await state.submitPlanAnswers(skipAll, revision.current);
+      else revision.current = await state.movePlanQuestion(plan.questionIndex + direction, revision.current);
     } catch {
       setFailed(true);
     } finally {
@@ -113,15 +116,17 @@ function Proposal({ plan }: { plan: PlanProposal }) {
 }
 
 export function PlanPane({ state, plan }: { state: Workspace; plan: PlanDraft }) {
-  const [feedback, setFeedback] = useState('');
+  const [feedbackDraft, setFeedbackDraft] = useState<{ token: string; text: string }>();
+  const feedback = feedbackDraft?.token === plan.token ? feedbackDraft?.text ?? '' : '';
   const planningAvailable = !!state.health?.planningEnabled && state.online;
   const generationAvailable = !!state.health?.generationEnabled && state.online;
   const stale = plan.phase !== PlanPhase.Built &&
     (state.project?.currentId !== plan.base || state.error === 'plan_stale');
-  const interactionError = state.error === 'plan_too_large' || state.error === 'plan_answers_needed' ? state.error : '';
+  const interactionError = ['plan_too_large', 'plan_answers_needed', 'plan_changed'].includes(state.error) ? state.error : '';
   const question = plan.questions[plan.questionIndex];
   const review = plan.phase === PlanPhase.Review && plan.proposal;
-  const interrupted = plan.phase === PlanPhase.Request && !state.busy;
+  const leased = !navigator.locks && (plan.request?.expiresAt ?? 0) > Date.now();
+  const interrupted = plan.phase === PlanPhase.Request && !state.busy && !leased;
   const needsRetry = plan.phase === PlanPhase.Failed || interrupted;
   return <section className="plan-card app-window">
     <header className="plan-heading">
@@ -134,12 +139,12 @@ export function PlanPane({ state, plan }: { state: Workspace; plan: PlanDraft })
       <button type="button" className="button soft" disabled={state.busy || !planningAvailable}
         onClick={() => void state.startPlanning(plan.prompt)}>{t('planRestart')}</button>
     </div> : plan.phase === PlanPhase.Questions && question ?
-      <Questions key={question.id} state={state} plan={plan} question={question}/> : <>
+      <Questions key={[plan.id, question.id, state.planReconcile].join(':')} state={state} plan={plan} question={question}/> : <>
         {plan.proposal && <Proposal plan={plan.proposal}/>}
         {plan.phase === PlanPhase.Built && <div className="plan-message"><Check size={15}/>{t('planBuilt')}</div>}
         {plan.phase === PlanPhase.Building && <div className="plan-message" role="status"><i className="spinner"/>{t('planBuilding')}</div>}
         {plan.phase === PlanPhase.Request && !interrupted &&
-          <div className="plan-message" role="status"><i className="spinner"/>{t('planWorking')}</div>}
+          <div className="plan-message" role="status"><i className="spinner"/>{leased && !state.busy ? t('planLeaseWaiting') : t('planWorking')}</div>}
         {needsRetry && <div className="plan-message" role="status">
           <span>{plan.error ? errorText(plan.error) : t('planInterrupted')}</span>
           <button type="button" className="button soft" disabled={state.busy || !planningAvailable}
@@ -150,14 +155,16 @@ export function PlanPane({ state, plan }: { state: Workspace; plan: PlanDraft })
           <form onSubmit={(event) => {
             event.preventDefault();
             const note = feedback.trim();
-            if (!note || !planningAvailable || state.busy) return;
-            setFeedback('');
-            void state.revisePlan(note);
+            if (!note || !plan.token || !planningAvailable || state.busy) return;
+            setFeedbackDraft(undefined);
+            void state.revisePlan(note, plan.token);
           }}>
             <label className="plan-feedback-label">
               {t('planFeedback')}
               <textarea className="plan-textarea" placeholder={t('planFeedbackHint')} rows={2} disabled={state.busy}
-                maxLength={PLAN_MAX_FEEDBACK_LENGTH} value={feedback} onChange={(event) => setFeedback(event.currentTarget.value)}/>
+                maxLength={PLAN_MAX_FEEDBACK_LENGTH} value={feedback} onChange={(event) => {
+                  if (plan.token) setFeedbackDraft({ token: plan.token, text: event.currentTarget.value });
+                }}/>
             </label>
             <div className="plan-actions">
               <button type="submit" className="button soft" disabled={state.busy || !planningAvailable || !feedback.trim()}>{t('planRevise')}</button>
