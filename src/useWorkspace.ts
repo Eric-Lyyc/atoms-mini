@@ -7,11 +7,11 @@ import {
   commitVersion, createProject, finishRun, listProjects, projectLock, readProject, readRecoverableProject,
   resumePendingRun, saveBusinessData, saveCandidates, startRun, StorageError,
   deleteLocalProject, isProjectDeleted, onProjectDeletion, startPlan, updatePlanAnswers, requestNextPlan,
-  resolvePlanRequest, projectRecoveryDeadline, approvePlan as approveStoredPlan,
+  resolvePlanRequest, projectRecoveryDeadline, updateComposerSettings, approvePlan as approveStoredPlan,
 } from './storage';
 import type { Project, Run, Version } from './storage';
 import { Direction, ProjectKind, RunStatus } from './types';
-import type { Candidate, Result } from './types';
+import type { Candidate, ComposerSettings, Result } from './types';
 import { t } from './copy';
 import { UUID_PATTERN } from './cloudProtocol';
 import { fetchPlan, type PlanAnswersRevision } from './projectPlan';
@@ -246,9 +246,9 @@ export function useWorkspace() {
     };
   }, []);
 
-  async function openTarget(kind: ProjectKind, current?: Project, title?: string) {
+  async function openTarget(kind: ProjectKind, current?: Project, title?: string, settings?: ComposerSettings) {
     if (current?.kind === kind) return current;
-    const next = await createProject(kind, title);
+    const next = await createProject(kind, title, settings);
     apply(next);
     if (projectLocation() !== next.id) {
       // 生成进行时不触发 hashchange 的输入清理，错误时仍可用原提示手动重试。
@@ -371,8 +371,9 @@ export function useWorkspace() {
     await persist({ projectId: target.id, runId: run.id, result: outcome.result }, signal);
   }
 
-  async function generate(race: boolean) {
+  async function generate(settings: ComposerSettings) {
     const prompt = draft.trim();
+    const { race } = settings;
     const raceModels = race ? health?.raceModels ?? undefined : undefined;
     if (!prompt || !health?.generationEnabled || !online || pending || project?.kind === ProjectKind.Replay) return;
     if (race && !raceModels) {
@@ -380,7 +381,7 @@ export function useWorkspace() {
       return;
     }
     await exclusive(async (signal, setOwner) => {
-      const target = await openTarget(ProjectKind.Real, project);
+      const target = await openTarget(ProjectKind.Real, project, undefined, settings);
       setOwner(target.id);
       const execute = () => withRun(target, prompt, signal, (run) => runBuild(target, run, signal, { raceModels }));
       // 新项目建成后才有锁名；已有项目在 exclusive 中已经取得锁。
@@ -403,12 +404,12 @@ export function useWorkspace() {
     apply(await resolvePlanRequest(target.id, active.id, active.request.id, result));
   }
 
-  async function startPlanning(prompt = draft): Promise<void> {
+  async function startPlanning(prompt = draft, settings?: ComposerSettings): Promise<void> {
     const text = prompt.trim();
     if (!text || text.length > PLAN_MAX_PROMPT_LENGTH || !health?.planningEnabled || !online || pending ||
         project?.kind === ProjectKind.Replay) return;
     await exclusive(async (signal, setOwner) => {
-      const target = await openTarget(ProjectKind.Real, project, text.slice(0, 40));
+      const target = await openTarget(ProjectKind.Real, project, text.slice(0, 40), settings);
       setOwner(target.id);
       const execute = async () => {
         const next = await startPlan(target.id, text, !!navigator.locks);
@@ -418,6 +419,11 @@ export function useWorkspace() {
       if (!project && navigator.locks) await navigator.locks.request(projectLock(target.id), execute);
       else await execute();
     }, project?.id);
+  }
+
+  async function saveComposerSettings(change: Partial<ComposerSettings>): Promise<void> {
+    if (!project) return;
+    apply(await updateComposerSettings(project.id, change));
   }
 
   async function editPlan(change: Parameters<typeof updatePlanAnswers>[2]): Promise<PlanAnswersRevision> {
@@ -543,7 +549,7 @@ export function useWorkspace() {
   }
 
   return {
-    project, projects, projectId, health, online, busy, activity, error, draft, setDraft, save,
+    project, projects, projectId, health, online, busy, activity, error, draft, setDraft, save, saveComposerSettings,
     plan, planReconcile, startPlanning, approvePlan,
     editPlanAnswer: (answer: PlanAnswer, revision: PlanAnswersRevision) => editPlan({ answer, revision }),
     movePlanQuestion: (index: number, revision: PlanAnswersRevision) => editPlan({ index, revision }),

@@ -15,9 +15,9 @@ import { PublishButton } from './PublishButton';
 import { CloudErrorCode, CloudSyncStatus } from './cloudWorkspace';
 import { standaloneHtml } from './preview';
 import type { DataValue } from './preview';
-import { StorageError, type Project, type Version } from './storage';
-import { Direction, ProjectKind, RunStatus } from './types';
-import type { Candidate, Metrics } from './types';
+import { readComposerSettings, StorageError, type Project, type Version } from './storage';
+import { ComposerMode, Direction, ProjectKind, RunStatus } from './types';
+import type { Candidate, ComposerSettings, Metrics } from './types';
 import { useWorkspace } from './useWorkspace';
 
 type Workspace = ReturnType<typeof useWorkspace>;
@@ -26,11 +26,6 @@ enum View {
   Preview = 'preview',
   Code = 'code',
   Versions = 'versions',
-  Plan = 'plan',
-}
-
-enum ComposerMode {
-  Build = 'build',
   Plan = 'plan',
 }
 
@@ -83,20 +78,44 @@ function CloudStatus({ state }: { state: Workspace }) {
 }
 
 function Composer({ state, home = false }: { state: Workspace; home?: boolean }) {
-  const [mode, setMode] = useState(ComposerMode.Build);
-  const [race, setRace] = useState(false);
+  const [homeSettings, setHomeSettings] = useState(() => readComposerSettings());
+  const [savingSettings, setSavingSettings] = useState(false);
+  const [settingsFailed, setSettingsFailed] = useState(false);
   const area = useRef<HTMLTextAreaElement>(null);
+  const settings = home ? homeSettings : readComposerSettings(state.project);
+  const { mode, race } = settings;
   const comparing = state.project?.runs.at(-1)?.status === RunStatus.Comparing;
   const disabled = state.busy || comparing || state.pending || state.project?.kind === ProjectKind.Replay;
   const planning = mode === ComposerMode.Plan;
   const raceAvailable = !!state.health?.raceModels;
   const planningAvailable = !!state.health?.planningEnabled;
   const modeAvailable = planning ? planningAvailable : !!state.health?.generationEnabled && (!race || raceAvailable);
-  const canSend = !disabled && modeAvailable && state.online && !!state.draft.trim();
+  const settingsDisabled = disabled || savingSettings;
+  const canSend = !settingsDisabled && modeAvailable && state.online && !!state.draft.trim();
+  const sendLabel = planning ? t('planStart') : home ? t('send') : t('iterate');
+
+  async function chooseSettings(change: Partial<ComposerSettings>) {
+    if ((change.mode ?? mode) === mode && (change.race ?? race) === race) return;
+    if (home) {
+      setHomeSettings((current) => ({ ...current, ...change }));
+      return;
+    }
+    // 等选择保存后才允许提交，立即按 Enter 也不会使用提交前的模式。
+    setSavingSettings(true);
+    setSettingsFailed(false);
+    try {
+      await state.saveComposerSettings(change);
+    } catch {
+      setSettingsFailed(true);
+    } finally {
+      setSavingSettings(false);
+    }
+  }
+
   function submit() {
     if (!canSend) return;
-    if (planning) void state.startPlanning();
-    else void state.generate(race);
+    if (planning) void state.startPlanning(state.draft, settings);
+    else void state.generate(settings);
   }
   function send(event: FormEvent) {
     event.preventDefault();
@@ -123,20 +142,26 @@ function Composer({ state, home = false }: { state: Workspace; home?: boolean })
       <div className="composer-foot">
         <div className="composer-modes">
           <div className="segmented" role="group" aria-label={t('composerMode')}>
-            <button type="button" aria-pressed={!planning} onClick={() => setMode(ComposerMode.Build)} disabled={disabled}>{t('buildMode')}</button>
-            <button type="button" aria-pressed={planning} onClick={() => setMode(ComposerMode.Plan)} disabled={disabled}><ClipboardList size={14}/>{t('planMode')}</button>
+            <button type="button" aria-pressed={!planning} onClick={() => void chooseSettings({ mode: ComposerMode.Build })}
+              disabled={settingsDisabled}>{t('buildMode')}</button>
+            <button type="button" aria-pressed={planning} onClick={() => void chooseSettings({ mode: ComposerMode.Plan })}
+              disabled={settingsDisabled}>{home && <ClipboardList size={14}/>} {t('planMode')}</button>
           </div>
           {!planning && <div className="segmented" role="group" aria-label={t('buildMethod')}>
-            <button type="button" aria-pressed={!race} onClick={() => setRace(false)} disabled={disabled}><Sparkles size={14}/>{t('single')}</button>
-            <button type="button" aria-pressed={race} onClick={() => setRace(true)}
-              disabled={disabled || !raceAvailable} title={!raceAvailable ? t('race_unavailable') : undefined}><GitCompareArrows size={14}/>{t('race')}</button>
+            <button type="button" aria-pressed={!race} aria-label={t('single')} onClick={() => void chooseSettings({ race: false })}
+              disabled={settingsDisabled}>{home ? <><Sparkles size={14}/>{t('single')}</> : t('singleShort')}</button>
+            <button type="button" aria-pressed={race} aria-label={t('race')} onClick={() => void chooseSettings({ race: true })}
+              disabled={settingsDisabled || !raceAvailable} title={!raceAvailable ? t('race_unavailable') : undefined}>
+              {home ? <><GitCompareArrows size={14}/>{t('race')}</> : t('raceShort')}</button>
           </div>}
         </div>
         {state.busy
-          ? <button type="button" className="button stop" onClick={state.stop}><Square size={13}/>{t('stop')}</button>
-          : <button type="submit" className="button primary" disabled={!canSend}>
-            {planning ? t('planStart') : home ? t('send') : t('iterate')}<ArrowUp size={16}/></button>}
+          ? <button type="button" className="button stop" onClick={state.stop} aria-label={t('stop')} title={home ? undefined : t('stop')}>
+            <Square size={13}/>{home && t('stop')}</button>
+          : <button type="submit" className="button primary" disabled={!canSend} aria-label={sendLabel} title={home ? undefined : sendLabel}>
+            {home && sendLabel}<ArrowUp size={16}/></button>}
       </div>
+      {settingsFailed && <p className="error" role="alert">{t('composerSettingsFailed')}</p>}
       {state.online && state.health?.generationEnabled && (planning ? !planningAvailable : !raceAvailable) &&
         <p className="composer-mode-hint">{planning ? t('planning_unavailable') : t('race_unavailable')}</p>}
     </form>
@@ -153,7 +178,7 @@ function Controls({ state }: { state: Workspace }) {
   if (state.project?.kind === ProjectKind.Replay) {
     return <div className="replay-note"><FlaskConical size={17}/><div><strong>{t('replay')}</strong><span>{t('replayOnly')}</span></div></div>;
   }
-  return <Composer state={state}/>;
+  return <Composer key={state.project?.id} state={state}/>;
 }
 
 function Sidebar({ state, show, dismiss }: { state: Workspace; show: boolean; dismiss: () => void }) {

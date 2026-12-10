@@ -1,7 +1,7 @@
 import { WORKSPACE_REQUEST_LIMIT, type WorkspaceProject, type WorkspaceRevision } from './cloudProtocol';
 import type { DataValue } from './preview';
-import type { Artifact, Candidate, Metrics } from './types';
-import { Action, Direction, ProjectKind, RunStatus } from './types';
+import type { Artifact, Candidate, ComposerSettings, Metrics } from './types';
+import { Action, ComposerMode, Direction, ProjectKind, RunStatus } from './types';
 import { PlanPhase, planBrief, type PlanAnswersRevision, type PlanDraft } from './projectPlan';
 import {
   MAX_GENERATION_SOURCE_BYTES, MAX_PLAN_GENERATION_REQUEST_BYTES, PLAN_BRIEF_MAX_LENGTH, PLAN_MAX_FEEDBACK_LENGTH,
@@ -54,6 +54,7 @@ export type Project = {
   runs: Run[];
   messages: { speaker: 'user' | 'assistant'; text: string; runId: string }[];
   plan?: PlanDraft;
+  composerSettings?: ComposerSettings;
 };
 
 type CloudWrite = WorkspaceRevision & { body: string };
@@ -183,7 +184,17 @@ export async function readProject(id: string): Promise<Project> {
   return project;
 }
 
-export async function createProject(kind: ProjectKind, title = ''): Promise<Project> {
+export function readComposerSettings(project?: Project): ComposerSettings {
+  const mode = project?.composerSettings?.mode;
+  const race = project?.composerSettings?.race;
+  // 旧项目从已有运行记录回显。赛马采用后也会保留 sequential 字段。
+  return {
+    mode: mode === ComposerMode.Build || mode === ComposerMode.Plan ? mode : project?.plan ? ComposerMode.Plan : ComposerMode.Build,
+    race: typeof race === 'boolean' ? race : project?.runs.some((run) => typeof run.sequential === 'boolean') ?? false,
+  };
+}
+
+export async function createProject(kind: ProjectKind, title = '', settings?: ComposerSettings): Promise<Project> {
   const project: Project = {
     id: crypto.randomUUID(),
     title,
@@ -195,6 +206,7 @@ export async function createProject(kind: ProjectKind, title = ''): Promise<Proj
     versions: [],
     messages: [],
     runs: [],
+    ...(settings && { composerSettings: settings }),
   };
   await projectTransaction(async (projects, cloud) => {
     await requestValue(projects.add(project));
@@ -202,6 +214,14 @@ export async function createProject(kind: ProjectKind, title = ''): Promise<Proj
   });
   projectChanged(project.id);
   return project;
+}
+
+export function updateComposerSettings(id: string, change: Partial<ComposerSettings>): Promise<Project> {
+  return modify(id, (project) => {
+    // 以事务读取的最新项目为准，另一标签页更新的另一项选择不会被覆盖。
+    project.composerSettings = { ...readComposerSettings(project), ...change };
+    return project;
+  });
 }
 
 function assertRunIdle(project: Project): void {

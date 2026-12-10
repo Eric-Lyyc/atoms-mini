@@ -3,6 +3,13 @@ export enum ProjectKind {
   Replay = 'replay',
 }
 
+export enum ComposerMode {
+  Build = 'build',
+  Plan = 'plan',
+}
+
+export type ComposerSettings = { mode: ComposerMode; race: boolean };
+
 export enum RunStatus {
   Running = 'running',
   Comparing = 'comparing',

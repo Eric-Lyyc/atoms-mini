@@ -180,6 +180,10 @@ try {
   await page.reload();
   await sandbox().getByRole('heading', { name: '候选 B' }).waitFor();
   await sandbox().getByRole('checkbox', { name: '保留业务数据' }).waitFor();
+  assert.equal(await page.getByRole('button', { name: '两路赛马', exact: true }).getAttribute('aria-pressed'), 'true');
+  const modifyButton = page.getByRole('button', { name: '发送修改', exact: true });
+  assert.equal(await modifyButton.textContent(), '');
+  assert.equal(await modifyButton.getAttribute('title'), '发送修改');
   assert.equal(await sandbox().getByRole('checkbox', { name: 'A 的试用数据' }).count(), 0);
 
   mode = 'a-fails';
@@ -407,6 +411,7 @@ try {
     await planner.goto(service);
     const planButton = (name) => planner.getByRole('button', { name, exact: true });
     assert.equal(await planButton('构建').getAttribute('aria-pressed'), 'true');
+    await planButton('两路赛马').click();
     await planButton('计划').click();
     await planner.getByRole('textbox', { name: '描述你想做的应用' }).fill(prompt);
     await planButton('开始计划').click();
@@ -448,6 +453,20 @@ try {
     await planner.frameLocator('.stage-pane iframe.preview-frame').getByRole('heading', { name: '费用工作台' }).waitFor();
     assert.equal(builds.length, 1);
     assert.equal(await planner.evaluate(() => document.documentElement.scrollWidth), 390);
+    await planButton('对话').click();
+    const projectComposer = planner.locator('.chat-pane .composer');
+    assert.equal(await projectComposer.getByRole('button', { name: '计划', exact: true }).getAttribute('aria-pressed'), 'true');
+    await projectComposer.getByRole('button', { name: '构建', exact: true }).click();
+    const raceChoice = projectComposer.getByRole('button', { name: '两路赛马', exact: true });
+    await raceChoice.waitFor();
+    assert.equal(await raceChoice.getAttribute('aria-pressed'), 'true');
+    assert.ok(await projectComposer.locator('.composer-foot').evaluate((foot) => {
+      const { top, bottom, right, left } = foot.getBoundingClientRect();
+      return [...foot.querySelectorAll('button')].every((button) => {
+        const rect = button.getBoundingClientRect();
+        return rect.top >= top && rect.bottom <= bottom && rect.left >= left && rect.right <= right;
+      }) && bottom - top <= 36;
+    }));
   } finally {
     await planning.close();
   }
