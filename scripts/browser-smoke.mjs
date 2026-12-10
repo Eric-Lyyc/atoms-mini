@@ -11,6 +11,8 @@ const browser = await chromium.launch({ executablePath: process.env.ATOMS_CHROMI
 const context = await browser.newContext({ viewport: { width: 1280, height: 850 }, acceptDownloads: true });
 const page = await context.newPage();
 const requests = [];
+const raceModels = { a: 'browser-fixture-a', b: 'browser-fixture-b' };
+const healthFixture = { ok: true, generationEnabled: true, planningEnabled: true, model: 'browser-fixture', raceModels };
 const homeTitle = '用一句话，造一个应用。';
 page.setDefaultTimeout(6000);
 page.on('pageerror', (error) => console.error('Browser runtime:', error.message));
@@ -96,7 +98,7 @@ try {
     };
   });
   // 仅拦截测试浏览器的请求。此脚本不会向生产模型发付费调用。
-  await page.route('**/api/health', (route) => route.fulfill({ json: { ok: true, generationEnabled: true, model: 'browser-fixture' } }));
+  await page.route('**/api/health', (route) => route.fulfill({ json: healthFixture }));
   await page.route('**/api/generate', async (route) => {
     const payload = route.request().postDataJSON();
     requests.push(payload);
@@ -108,7 +110,7 @@ try {
     await route.fulfill({
       contentType: 'text/event-stream',
       body: event('delta', {text: html}) +
-        event('done', {model: 'browser-fixture', elapsedMs: 125, finishReason: 'stop', usage: { input: 25, output: 30 }}),
+        event('done', {model: raceModels[payload.direction] ?? healthFixture.model, elapsedMs: 125, finishReason: 'stop', usage: { input: 25, output: 30 }}),
     });
   });
 
@@ -167,6 +169,10 @@ try {
   await sandbox().getByRole('heading', { name: '候选 A' }).waitFor();
   await sandbox(1).getByRole('heading', { name: '候选 B' }).waitFor();
   assert.equal(requests.length, 5);
+  assert.equal(requests.find(({ direction }) => direction === 'a').expectedModel, raceModels.a);
+  assert.equal(requests.find(({ direction }) => direction === 'b').expectedModel, raceModels.b);
+  await page.getByText(raceModels.a, { exact: true }).waitFor();
+  await page.getByText(raceModels.b, { exact: true }).waitFor();
   await addTask('A 的试用数据');
   assert.equal(await sandbox(1).getByRole('checkbox', { name: 'A 的试用数据' }).count(), 0);
   await page.getByRole('button', { name: '采用此版本' }).nth(1).click();
@@ -361,7 +367,92 @@ try {
     await removal.close();
   }
 
-  console.log('Browser smoke passed: input/IME, save, two iterations, restore, compare A+B and partial failure, private data stays out of model repair, comparison and project save retries, current project survives stale load, file export, offline replay, 390px layout, sidebar cleanup, deep-link cloud recovery, and cross-tab offline deletion retries.');
+  const planning = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  try {
+    const planner = await planning.newPage();
+    planner.setDefaultTimeout(6000);
+    const planRequests = [];
+    const builds = [];
+    const prompt = '做一个团队费用分摊工具';
+    const questions = [
+      { id: 'audience', kind: 'single', prompt: '谁会使用这个工具？', options: [{ id: 'team', label: '项目团队' }, { id: 'self', label: '个人使用' }] },
+      { id: 'reports', kind: 'multiple', prompt: '需要哪些输出？', options: [{ id: 'summary', label: '分摊汇总' }, { id: 'reconcile', label: '待核账列表' }] },
+      { id: 'color', kind: 'single', prompt: '希望采用哪个配色？', options: [{ id: 'calm', label: '浅色' }, { id: 'bold', label: '深色' }] },
+    ];
+    const proposal = {
+      title: '项目费用分摊方案',
+      overview: '让团队共同核对并结算支出。',
+      decisions: ['每笔支出由参与人分摊'],
+      steps: ['录入费用后生成小组汇总'],
+      acceptance: ['每个人的余额可以核对'],
+    };
+    await planner.route('**/api/health', (route) => route.fulfill({ json: healthFixture }));
+    await planner.route('**/api/plan', async (route) => {
+      const input = route.request().postDataJSON();
+      planRequests.push(input);
+      if (input.action === 'discover') return route.fulfill({ json: { type: 'questions', questions } });
+      if (planRequests.length === 2) return route.fulfill({ status: 503, json: { code: 'upstream_unavailable' } });
+      return route.fulfill({ json: { type: 'plan', plan: proposal } });
+    });
+    await planner.route('**/api/generate', async (route) => {
+      builds.push(route.request().postDataJSON());
+      const html = fixture.replace('今天，做点小事。', '费用工作台');
+      await route.fulfill({
+        contentType: 'text/event-stream',
+        body: event('delta', { text: JSON.stringify({ title: '费用工作台', plan: [], summary: '费用分摊计划已实现。', html, limitations: [] }) }) +
+          event('done', { model: healthFixture.model, elapsedMs: 80, finishReason: 'stop' }),
+      });
+    });
+
+    await planner.goto(service);
+    const planButton = (name) => planner.getByRole('button', { name, exact: true });
+    assert.equal(await planButton('构建').getAttribute('aria-pressed'), 'true');
+    await planButton('计划').click();
+    await planner.getByRole('textbox', { name: '描述你想做的应用' }).fill(prompt);
+    await planButton('开始计划').click();
+    await planner.getByRole('radio', { name: '项目团队' }).check();
+    await planButton('下一题').click();
+    await planner.getByRole('checkbox', { name: '分摊汇总' }).check();
+    await planner.getByRole('checkbox', { name: '其他' }).check();
+    await planner.getByRole('textbox', { name: '请输入其他想法' }).fill('月度账单');
+    await planButton('上一题').click();
+    assert.equal(await planner.getByRole('radio', { name: '项目团队' }).isChecked(), true);
+    await planButton('下一题').click();
+    await planner.getByRole('checkbox', { name: '分摊汇总' }).waitFor();
+    await planner.reload();
+    await planner.getByRole('checkbox', { name: '分摊汇总' }).waitFor();
+    assert.equal(await planner.getByRole('checkbox', { name: '分摊汇总' }).isChecked(), true);
+    assert.equal(await planner.getByRole('textbox', { name: '请输入其他想法' }).inputValue(), '月度账单');
+    assert.equal(planRequests.length, 1);
+    await planButton('下一题').click();
+    await planButton('跳过').click();
+    await planButton('重试计划').waitFor();
+    await planner.reload();
+    await planButton('重试计划').waitFor();
+    assert.equal(planRequests.length, 2);
+    assert.equal(builds.length, 0);
+    await planButton('重试计划').click();
+    await planner.getByRole('heading', { name: proposal.title }).waitFor();
+    assert.equal(planRequests.length, 3);
+    assert.equal(planRequests[2].prompt, prompt);
+    assert.equal(planRequests[2].answers.find(({ questionId }) => questionId === 'reports').other, '月度账单');
+    assert.equal(planRequests[2].answers.find(({ questionId }) => questionId === 'color').skipped, true);
+    assert.equal(builds.length, 0);
+    await planner.reload();
+    await planButton('批准并构建').click();
+    await planner.frameLocator('.stage-pane iframe.preview-frame').getByRole('heading', { name: '费用工作台' }).waitFor();
+    assert.equal(builds.length, 1);
+    assert.equal(builds[0].prompt, prompt);
+    assert.match(builds[0].planBrief, /月度账单/);
+    await planner.reload();
+    await planner.frameLocator('.stage-pane iframe.preview-frame').getByRole('heading', { name: '费用工作台' }).waitFor();
+    assert.equal(builds.length, 1);
+    assert.equal(await planner.evaluate(() => document.documentElement.scrollWidth), 390);
+  } finally {
+    await planning.close();
+  }
+
+  console.log('Browser smoke passed: input/IME, save, two iterations, restore, compare A+B and partial failure, private data stays out of model repair, comparison and project save retries, current project survives stale load, file export, offline replay, 390px layout, sidebar cleanup, deep-link cloud recovery, cross-tab offline deletion retries, and mobile Plan approval/recovery.');
 } catch (error) {
   console.error('Browser smoke error:', {
     url: page.url(),

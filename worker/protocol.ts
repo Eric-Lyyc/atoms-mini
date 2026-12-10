@@ -1,3 +1,5 @@
+import { MAX_GENERATION_REQUEST_BYTES, PLAN_BRIEF_MAX_LENGTH, PLAN_MAX_PROMPT_LENGTH } from '../src/planProtocol';
+
 export enum GenerationAction {
   Create = 'create',
   Iterate = 'iterate',
@@ -19,6 +21,8 @@ export enum RepairDiagnostic {
 
 export enum ErrorCode {
   GenerationDisabled = 'generation_disabled',
+  RaceUnavailable = 'race_unavailable',
+  ModelConfigurationChanged = 'model_configuration_changed',
   InvalidOrigin = 'invalid_origin',
   InvalidContentType = 'invalid_content_type',
   PayloadTooLarge = 'payload_too_large',
@@ -59,12 +63,12 @@ export interface GenerationRequest {
   prompt: string;
   html?: string;
   diagnostic?: RepairDiagnostic;
+  planBrief?: string;
+  expectedModel?: string;
 }
 
-const MAX_REQUEST_BYTES = 192 * 1024;
 const MAX_SOURCE_BYTES = 96 * 1024;
-const MAX_PROMPT_LENGTH = 4_000;
-const REQUEST_FIELDS = new Set(['requestId', 'action', 'direction', 'prompt', 'html', 'diagnostic']);
+const REQUEST_FIELDS = new Set(['requestId', 'action', 'direction', 'prompt', 'html', 'diagnostic', 'planBrief', 'expectedModel']);
 const REPAIR_DIAGNOSTICS = new Set<unknown>(Object.values(RepairDiagnostic));
 const encoder = new TextEncoder();
 
@@ -80,7 +84,9 @@ export function mediaType(headers: Headers): string | undefined {
   return headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase();
 }
 
-export async function readRequestJson(request: Request, maxBytes = MAX_REQUEST_BYTES): Promise<unknown> {
+export async function readRequestJson(
+  request: Request | Response, maxBytes = MAX_GENERATION_REQUEST_BYTES, signal?: AbortSignal,
+): Promise<unknown> {
   const contentLength = request.headers.get('content-length');
   if (contentLength !== null) {
     if (!/^\d+$/.test(contentLength)) throw new GenerationError(ErrorCode.InvalidRequest, 400);
@@ -93,10 +99,14 @@ export async function readRequestJson(request: Request, maxBytes = MAX_REQUEST_B
   const decoder = new TextDecoder('utf-8', { fatal: true });
   let byteCount = 0;
   let body = '';
+  const cancel = () => { void reader.cancel().catch(() => {}); };
+  signal?.addEventListener('abort', cancel, { once: true });
   try {
+    signal?.throwIfAborted();
     // Content-Length 只用于提前拒绝，实际读取仍逐块计算原始字节数。
     for (;;) {
       const chunk = await reader.read();
+      signal?.throwIfAborted();
       if (chunk.done) break;
       byteCount += chunk.value.byteLength;
       if (byteCount > maxBytes) throw new GenerationError(ErrorCode.PayloadTooLarge, 413);
@@ -108,6 +118,7 @@ export async function readRequestJson(request: Request, maxBytes = MAX_REQUEST_B
     if (error instanceof GenerationError) throw error;
     throw new GenerationError(ErrorCode.InvalidRequest, 400);
   } finally {
+    signal?.removeEventListener('abort', cancel);
     reader.releaseLock();
   }
 }
@@ -120,13 +131,16 @@ export async function readGenerationRequest(request: Request): Promise<Generatio
   if (!isRecord(body) || typeof body.requestId !== 'string' || !/^[a-zA-Z0-9_-]{1,80}$/.test(body.requestId)) {
     throw new GenerationError(ErrorCode.InvalidRequest, 400);
   }
-  const { action, direction, prompt, html, diagnostic, requestId } = body;
+  const { action, direction, prompt, html, diagnostic, requestId, planBrief, expectedModel } = body;
   // 修复请求只带失败类别，避免把运行时异常内容转发给模型。
   if (
     Object.keys(body).some((key) => !REQUEST_FIELDS.has(key)) ||
     (action !== GenerationAction.Create && action !== GenerationAction.Iterate && action !== GenerationAction.Repair) ||
     (direction !== Direction.Single && direction !== Direction.A && direction !== Direction.B) ||
-    typeof prompt !== 'string' || !prompt.trim() || prompt.length > MAX_PROMPT_LENGTH ||
+    typeof prompt !== 'string' || !prompt.trim() || prompt.length > PLAN_MAX_PROMPT_LENGTH ||
+    (planBrief !== undefined && (typeof planBrief !== 'string' || !planBrief.trim() || planBrief.length > PLAN_BRIEF_MAX_LENGTH)) ||
+    (expectedModel !== undefined && (direction === Direction.Single || typeof expectedModel !== 'string' ||
+      !/^[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,199}$/.test(expectedModel))) ||
     (html !== undefined && typeof html !== 'string') ||
     (diagnostic !== undefined && !isRepairDiagnostic(diagnostic)) ||
     (action === GenerationAction.Iterate && !html?.trim()) ||
@@ -139,7 +153,7 @@ export async function readGenerationRequest(request: Request): Promise<Generatio
   if (html !== undefined && encoder.encode(html).byteLength > MAX_SOURCE_BYTES) {
     throw new GenerationError(ErrorCode.PayloadTooLarge, 413, requestId);
   }
-  return { requestId, action, direction, prompt: prompt.trim(), html, diagnostic };
+  return { requestId, action, direction, prompt: prompt.trim(), html, diagnostic, planBrief, expectedModel };
 }
 
 export const JSON_HEADERS = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' };

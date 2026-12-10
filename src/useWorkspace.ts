@@ -6,13 +6,16 @@ import type { DataValue } from './preview';
 import {
   commitVersion, createProject, finishRun, listProjects, projectLock, readProject, readRecoverableProject,
   resumePendingRun, saveBusinessData, saveCandidates, startRun, StorageError,
-  deleteLocalProject, isProjectDeleted, onProjectDeletion,
+  deleteLocalProject, isProjectDeleted, onProjectDeletion, startPlan, updatePlanAnswers, requestNextPlan,
+  resolvePlanRequest, approvePlan as approveStoredPlan,
 } from './storage';
 import type { Project, Run, Version } from './storage';
 import { Direction, ProjectKind, RunStatus } from './types';
 import type { Candidate, Result } from './types';
 import { t } from './copy';
 import { UUID_PATTERN } from './cloudProtocol';
+import { fetchPlan } from './projectPlan';
+import { PLAN_MAX_PROMPT_LENGTH, type PlanAnswer } from './planProtocol';
 import { CloudErrorCode, CloudRequestError, CloudSyncStatus, workspaceCloud, type SyncState } from './cloudWorkspace';
 
 export type Health = {
@@ -20,6 +23,8 @@ export type Health = {
   generationEnabled: boolean;
   model?: string;
   comparisonSequential?: boolean;
+  planningEnabled?: boolean;
+  raceModels?: { a: string; b: string } | null;
 };
 type Attempt = { projectId: string; runId: string } & (
   { result: Result; restoredFrom?: string } | { candidates: Candidate[]; sequential: boolean }
@@ -59,6 +64,7 @@ export function useWorkspace() {
   const deletedProjects = useRef(new Set<string>());
   const deferredSaves = useRef(new Map<string, Attempt>());
   const project = projects.find((item) => item.id === projectId);
+  const plan = project?.plan;
   const pending = projectId ? pendingSaves.get(projectId) : undefined;
 
   function apply(project: Project) {
@@ -222,9 +228,9 @@ export function useWorkspace() {
     };
   }, []);
 
-  async function openTarget(kind: ProjectKind, current?: Project) {
+  async function openTarget(kind: ProjectKind, current?: Project, title?: string) {
     if (current?.kind === kind) return current;
-    const next = await createProject(kind);
+    const next = await createProject(kind, title);
     apply(next);
     if (projectLocation() !== next.id) {
       // 生成进行时不触发 hashchange 的输入清理，错误时仍可用原提示手动重试。
@@ -296,7 +302,10 @@ export function useWorkspace() {
   }
 
   async function withRun(target: Project, prompt: string, signal: AbortSignal, runWork: (run: Run) => Promise<void>) {
-    const run = await startRun(target.id, prompt);
+    await completeRun(target, await startRun(target.id, prompt), signal, runWork);
+  }
+
+  async function completeRun(target: Project, run: Run, signal: AbortSignal, runWork: (run: Run) => Promise<void>) {
     try {
       apply(await readProject(target.id));
       await runWork(run);
@@ -309,41 +318,117 @@ export function useWorkspace() {
     }
   }
 
+  async function runBuild(
+    target: Project, run: Run, signal: AbortSignal,
+    options: { previous?: string; planBrief?: string; raceModels?: NonNullable<Health['raceModels']> } = {},
+  ) {
+    const current = await readProject(target.id);
+    const previous = options.planBrief !== undefined
+      ? options.previous
+      : current.versions.find((version) => version.id === run.base)?.artifact.html;
+    const directions = options.raceModels ? [Direction.A, Direction.B] : [Direction.Single];
+    const started = Date.now();
+    let repairCount = 0;
+    const candidate = (direction: Direction) => generateCandidate({
+      prompt: run.prompt, previous, direction, planBrief: options.planBrief,
+      expectedModel: direction === Direction.Single ? undefined : options.raceModels?.[direction],
+    }, current.data, signal, (stage, branch) => {
+      setActivity((last) => ({ id: target.id, start: started, stages: { ...last?.stages, [branch]: stage } }));
+    }, () => {
+      if (repairCount >= 1 || signal.aborted) return false;
+      repairCount += 1;
+      return true;
+    });
+    // 两个候选共用冻结输入，同时发起，各自保留实际模型和失败结果。
+    const results = await Promise.all(directions.map(candidate));
+    signal.throwIfAborted();
+    if (options.raceModels) {
+      if (!results.some((item) => item.result)) throw new GenerationError(results[0]?.error ?? 'invalid_output');
+      await persist({ projectId: target.id, runId: run.id, candidates: results, sequential: false }, signal);
+      return;
+    }
+    const outcome = results[0];
+    if (!outcome.result) throw new GenerationError(outcome.error ?? 'invalid_output');
+    await persist({ projectId: target.id, runId: run.id, result: outcome.result }, signal);
+  }
+
   async function generate(race: boolean) {
     const prompt = draft.trim();
+    const raceModels = race ? health?.raceModels ?? undefined : undefined;
     if (!prompt || !health?.generationEnabled || !online || pending || project?.kind === ProjectKind.Replay) return;
+    if (race && !raceModels) {
+      setError('race_unavailable');
+      return;
+    }
     await exclusive(async (signal, setOwner) => {
       const target = await openTarget(ProjectKind.Real, project);
       setOwner(target.id);
-      const execute = () => withRun(target, prompt, signal, async (run) => {
-        const current = await readProject(target.id);
-        const previous = current.versions.find((version) => version.id === run.base)?.artifact.html;
-        const directions = race ? [Direction.A, Direction.B] : [Direction.Single];
-        const started = Date.now();
-        const sequential = race && !!health.comparisonSequential;
-        let repairCount = 0;
-        const candidate = (direction: Direction) => generateCandidate({ prompt, previous, direction }, current.data, signal, (stage, branch) => {
-          setActivity((last) => ({ id: target.id, start: started, stages: { ...last?.stages, [branch]: stage } }));
-        }, () => {
-          if (repairCount >= 1 || signal.aborted) return false;
-          repairCount += 1;
-          return true;
-        });
-        const results = sequential ? [await candidate(Direction.A), await candidate(Direction.B)] : await Promise.all(directions.map(candidate));
-        signal.throwIfAborted();
-        if (race) {
-          if (!results.some((item) => item.result)) throw new GenerationError(results[0]?.error ?? 'invalid_output');
-          await persist({ projectId: target.id, runId: run.id, candidates: results, sequential }, signal);
-          return;
-        }
-        const outcome = results[0];
-        if (!outcome.result) throw new GenerationError(outcome.error ?? 'invalid_output');
-        await persist({ projectId: target.id, runId: run.id, result: outcome.result }, signal);
-      });
+      const execute = () => withRun(target, prompt, signal, (run) => runBuild(target, run, signal, { raceModels }));
       // 新项目建成后才有锁名；已有项目在 exclusive 中已经取得锁。
       if (!project && navigator.locks) await navigator.locks.request(projectLock(target.id), execute);
       else await execute();
     }, project?.id);
+  }
+
+  async function sendPlan(target: Project, signal: AbortSignal): Promise<void> {
+    const active = target.plan;
+    if (!active?.request) throw new Error(StorageError.PlanStale);
+    apply(target);
+    let result: Awaited<ReturnType<typeof fetchPlan>> | { error: string };
+    try {
+      result = await fetchPlan(active, signal);
+      signal.throwIfAborted();
+    } catch (failure) {
+      result = { error: signal.aborted ? 'interrupted' : errorCode(failure) };
+    }
+    apply(await resolvePlanRequest(target.id, active.id, active.request.id, result));
+  }
+
+  async function startPlanning(prompt = draft): Promise<void> {
+    const text = prompt.trim();
+    if (!text || text.length > PLAN_MAX_PROMPT_LENGTH || !health?.planningEnabled || !online || pending ||
+        project?.kind === ProjectKind.Replay) return;
+    await exclusive(async (signal, setOwner) => {
+      const target = await openTarget(ProjectKind.Real, project, text.slice(0, 40));
+      setOwner(target.id);
+      const execute = async () => {
+        const next = await startPlan(target.id, text);
+        if (projectLocation() === target.id) setDraft('');
+        await sendPlan(next, signal);
+      };
+      if (!project && navigator.locks) await navigator.locks.request(projectLock(target.id), execute);
+      else await execute();
+    }, project?.id);
+  }
+
+  async function editPlan(change: Parameters<typeof updatePlanAnswers>[2]): Promise<void> {
+    if (!project || !plan) return;
+    try {
+      apply(await updatePlanAnswers(project.id, plan.id, change));
+    } catch (failure) {
+      if (projectLocation() === project.id) setError(errorCode(failure));
+      throw failure;
+    }
+  }
+
+  async function continuePlan(continuation: Parameters<typeof requestNextPlan>[2]): Promise<void> {
+    if (!project || !plan || !health?.planningEnabled || !online) return;
+    await exclusive(async (signal) => {
+      const next = await requestNextPlan(project.id, plan.id, continuation);
+      await sendPlan(next, signal);
+    }, project.id);
+  }
+
+  async function approvePlan(): Promise<void> {
+    if (!project || !plan?.token || !health?.generationEnabled || !online || pending) return;
+    const token = plan.token;
+    await exclusive(async (signal) => {
+      const approved = await approveStoredPlan(project.id, plan.id, token);
+      await completeRun(project, approved.run, signal, (run) => runBuild(project, run, signal, {
+        previous: approved.previous,
+        planBrief: approved.brief,
+      }));
+    }, project.id);
   }
 
   async function openReplay() {
@@ -435,6 +520,12 @@ export function useWorkspace() {
 
   return {
     project, projects, projectId, health, online, busy, activity, error, draft, setDraft, save,
+    plan, startPlanning, approvePlan,
+    editPlanAnswer: (answer: PlanAnswer) => editPlan({ answer }),
+    movePlanQuestion: (index: number) => editPlan({ index }),
+    submitPlanAnswers: (skipAll = false) => continuePlan({ skipAll }),
+    revisePlan: (feedback: string) => continuePlan({ feedback }),
+    retryPlan: () => plan?.request ? continuePlan({ retry: plan.request.id }) : Promise.resolve(),
     cloudState: projectId ? cloudStates.get(projectId) : undefined,
     cloudReload: projectId ? cloudReloads.get(projectId) ?? 0 : 0,
     cloudRestoreFailed,

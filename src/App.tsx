@@ -1,12 +1,15 @@
 import { useEffect, useRef, useState } from 'react';
 import type { FormEvent, KeyboardEvent } from 'react';
 import {
-  ArrowDownToLine, ArrowUp, ArrowUpRight, Box, Check, Code2, Columns2, Copy, Cloud,
+  ArrowDownToLine, ArrowUp, ArrowUpRight, Box, Check, Code2, Columns2, Copy, Cloud, ClipboardList,
   FlaskConical, Folder, GitCompareArrows, History, LayoutTemplate, ListTodo, Menu,
   Monitor, PanelTop, RefreshCw, Smartphone, Sparkles, SplitSquareHorizontal, Square, Terminal, Trash2, X,
 } from 'lucide-react';
 import { Stage } from './agent';
 import { errorText, t } from './copy';
+import { PlanPane } from './PlanPane';
+import { PlanPhase } from './projectPlan';
+import { PLAN_MAX_PROMPT_LENGTH } from './planProtocol';
 import { PreviewPane } from './PreviewPane';
 import { PublishButton } from './PublishButton';
 import { CloudErrorCode, CloudSyncStatus } from './cloudWorkspace';
@@ -23,6 +26,12 @@ enum View {
   Preview = 'preview',
   Code = 'code',
   Versions = 'versions',
+  Plan = 'plan',
+}
+
+enum ComposerMode {
+  Build = 'build',
+  Plan = 'plan',
 }
 
 enum MobilePane {
@@ -74,19 +83,29 @@ function CloudStatus({ state }: { state: Workspace }) {
 }
 
 function Composer({ state, home = false }: { state: Workspace; home?: boolean }) {
+  const [mode, setMode] = useState(ComposerMode.Build);
   const [race, setRace] = useState(false);
   const area = useRef<HTMLTextAreaElement>(null);
   const comparing = state.project?.runs.at(-1)?.status === RunStatus.Comparing;
   const disabled = state.busy || comparing || state.pending || state.project?.kind === ProjectKind.Replay;
-  const canSend = !disabled && !!state.health?.generationEnabled && state.online && !!state.draft.trim();
+  const planning = mode === ComposerMode.Plan;
+  const raceAvailable = !!state.health?.raceModels;
+  const planningAvailable = !!state.health?.planningEnabled;
+  const modeAvailable = planning ? planningAvailable : !!state.health?.generationEnabled && (!race || raceAvailable);
+  const canSend = !disabled && modeAvailable && state.online && !!state.draft.trim();
+  function submit() {
+    if (!canSend) return;
+    if (planning) void state.startPlanning();
+    else void state.generate(race);
+  }
   function send(event: FormEvent) {
     event.preventDefault();
-    if (canSend) void state.generate(race);
+    submit();
   }
   function key(event: KeyboardEvent<HTMLTextAreaElement>) {
     if (event.key !== 'Enter' || event.shiftKey || event.nativeEvent.isComposing || event.keyCode === 229) return;
     event.preventDefault();
-    if (canSend) void state.generate(race);
+    submit();
   }
   return <>
     <form className="composer" onSubmit={send}>
@@ -95,21 +114,31 @@ function Composer({ state, home = false }: { state: Workspace; home?: boolean })
         aria-label={t('promptLabel')}
         placeholder={home ? t('homePlaceholder') : t('iteratePlaceholder')}
         value={state.draft}
-        maxLength={4000}
+        maxLength={PLAN_MAX_PROMPT_LENGTH}
         onChange={(event) => state.setDraft(event.target.value)}
         onKeyDown={key}
         disabled={disabled}
         rows={home ? 3 : 2}
       />
       <div className="composer-foot">
-        <div className="segmented" aria-label={t('live')}>
-          <button type="button" aria-pressed={!race} onClick={() => setRace(false)} disabled={disabled}><Sparkles size={14}/>{t('single')}</button>
-          <button type="button" aria-pressed={race} onClick={() => setRace(true)} disabled={disabled}><GitCompareArrows size={14}/>{t('race')}</button>
+        <div className="composer-modes">
+          <div className="segmented" role="group" aria-label={t('composerMode')}>
+            <button type="button" aria-pressed={!planning} onClick={() => setMode(ComposerMode.Build)} disabled={disabled}>{t('buildMode')}</button>
+            <button type="button" aria-pressed={planning} onClick={() => setMode(ComposerMode.Plan)} disabled={disabled}><ClipboardList size={14}/>{t('planMode')}</button>
+          </div>
+          {!planning && <div className="segmented" role="group" aria-label={t('buildMethod')}>
+            <button type="button" aria-pressed={!race} onClick={() => setRace(false)} disabled={disabled}><Sparkles size={14}/>{t('single')}</button>
+            <button type="button" aria-pressed={race} onClick={() => setRace(true)}
+              disabled={disabled || !raceAvailable} title={!raceAvailable ? t('race_unavailable') : undefined}><GitCompareArrows size={14}/>{t('race')}</button>
+          </div>}
         </div>
         {state.busy
           ? <button type="button" className="button stop" onClick={state.stop}><Square size={13}/>{t('stop')}</button>
-          : <button type="submit" className="button primary" disabled={!canSend}>{home ? t('send') : t('iterate')}<ArrowUp size={16}/></button>}
+          : <button type="submit" className="button primary" disabled={!canSend}>
+            {planning ? t('planStart') : home ? t('send') : t('iterate')}<ArrowUp size={16}/></button>}
       </div>
+      {state.online && state.health?.generationEnabled && (planning ? !planningAvailable : !raceAvailable) &&
+        <p className="composer-mode-hint">{planning ? t('planning_unavailable') : t('race_unavailable')}</p>}
     </form>
     {home && <div className="prompts" aria-label={t('promptLabel')}>
       {prompts.map(({ name, prompt, Icon }) => <button key={name} type="button" className="chip" onClick={() => {
@@ -316,7 +345,11 @@ function CandidateCard({ candidate, state, project }: { candidate: Candidate; st
   const { result, direction } = candidate;
   const name = direction === Direction.A ? t('candidateA') : t('candidateB');
   return <article className="candidate">
-    <header><span className="candidate-symbol">{direction.toUpperCase()}</span><div><h2>{name}</h2><p>{direction === Direction.A ? t('candidateAHint') : t('candidateBHint')}</p></div></header>
+    <header><span className="candidate-symbol">{direction.toUpperCase()}</span><div><h2>{name}</h2>
+      {candidate.model
+        ? !result && <p className="candidate-model">{t('candidateExpectedModel')} · {candidate.model}</p>
+        : <p>{direction === Direction.A ? t('candidateAHint') : t('candidateBHint')}</p>}
+    </div></header>
     {result ? <>
       <Meta metrics={result.metrics}/>
       {failure ? <div className="error" role="alert">{failure}</div>
@@ -347,8 +380,7 @@ function StagePane({ state, project, viewing, onViewing }: { state: Workspace; p
   useEffect(() => {
     setFailure('');
     setHistoric(null);
-    if (current?.id) onViewing(View.Preview);
-  }, [current?.id, onViewing]);
+  }, [current?.id]);
 
   async function copy() {
     if (!canExport) return;
@@ -380,6 +412,8 @@ function StagePane({ state, project, viewing, onViewing }: { state: Workspace; p
   return <section className="stage-pane" aria-label={t('preview')}>
     <div className="stage-toolbar">
       <div className="view-tabs">
+        {state.plan && <button type="button" disabled={!!comparing}
+          className={viewing === View.Plan ? 'selected' : ''} onClick={() => change(View.Plan)}><ClipboardList size={16}/>{t('planPane')}</button>}
         <button type="button" className={viewing === View.Preview ? 'selected' : ''} onClick={() => change(View.Preview)}><Monitor size={16}/>{t('preview')}</button>
         <button type="button" disabled={!canExport} className={viewing === View.Code ? 'selected' : ''} onClick={() => change(View.Code)}><Code2 size={16}/>{t('code')}</button>
         <button type="button" disabled={!current || !!comparing} className={viewing === View.Versions ? 'selected' : ''} onClick={() => change(View.Versions)}><History size={16}/>{t('history')}</button>
@@ -398,7 +432,8 @@ function StagePane({ state, project, viewing, onViewing }: { state: Workspace; p
       {comparing ? <>
         <div className="compare-heading"><div><span className="eyebrow"><Columns2 size={15}/>{last.sequential ? t('sequence') : t('parallel')}</span><h2>{t('compareTitle')}</h2><p>{t('compareHint')}</p></div><button type="button" className="button soft" disabled={state.busy} onClick={() => void state.discardCompare()}>{t('cancelCompare')}</button></div>
         <div className="compare-grid">{comparing.map((candidate) => <CandidateCard key={last.id + candidate.direction} candidate={candidate} project={project} state={state}/>)}</div>
-      </> : viewing === View.Code && canExport ? <div className="code-panel">
+      </> : viewing === View.Plan && state.plan ? <PlanPane key={state.plan.id} state={state} plan={state.plan}/>
+        : viewing === View.Code && canExport ? <div className="code-panel">
         <div className="code-top"><span><Terminal size={16}/> {version.artifact.title}.html</span><button type="button" className="button soft" onClick={() => void copy()}>{copied ? <Check size={15}/> : <Copy size={15}/>} {copied ? t('copied') : t('copy')}</button></div>
         <pre tabIndex={0}><code>{source()}</code></pre>
       </div> : viewing === View.Versions && !historic ? <div className="history-list">
@@ -426,10 +461,11 @@ export function App() {
   const [mobile, setMobile] = useState(MobilePane.Chat);
   const project = state.project;
   const compare = project?.runs.at(-1)?.status === RunStatus.Comparing;
-  useEffect(() => { setViewing(View.Preview); setMobile(MobilePane.Chat); }, [state.projectId]);
+  const activePlanId = state.plan?.phase === PlanPhase.Built ? undefined : state.plan?.id;
   useEffect(() => {
-    if (project?.currentId || compare) setMobile(MobilePane.Stage);
-  }, [project?.currentId, compare]);
+    setViewing(activePlanId && !compare ? View.Plan : View.Preview);
+    setMobile(activePlanId || project?.currentId || compare ? MobilePane.Stage : MobilePane.Chat);
+  }, [state.projectId, project?.currentId, compare, activePlanId]);
 
   return <div className="app-shell">
     <header className="masthead">

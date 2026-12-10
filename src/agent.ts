@@ -12,7 +12,7 @@ export enum Stage {
 }
 
 export type Activity = (stage: Stage, direction: Direction) => void;
-export type RunInput = { prompt: string; previous?: string; direction: Direction };
+export type RunInput = { prompt: string; previous?: string; direction: Direction; planBrief?: string; expectedModel?: string };
 type Done = { model: string; elapsedMs: number; finishReason: string; usage?: { input: number; output: number } };
 
 export class GenerationError extends Error {
@@ -103,13 +103,18 @@ async function callModel(input: RunInput, signal: AbortSignal, repair?: RepairDi
       direction: input.direction,
       html: input.previous,
       diagnostic: repair,
+      planBrief: input.planBrief,
+      expectedModel: input.expectedModel,
     }),
     signal,
   }).catch(() => {
     signal.throwIfAborted();
     throw new GenerationError('stream_interrupted');
   });
-  return (await readGeneration(response, signal)).result;
+  const result = (await readGeneration(response, signal)).result;
+  // 只接纳与开赛时的候选模型一致的回执，避免配置变更后仍显示旧分支身份。
+  if (input.expectedModel && result.metrics.model !== input.expectedModel) throw new GenerationError('model_configuration_changed');
+  return result;
 }
 
 export async function checkArtifact(
@@ -156,6 +161,7 @@ export async function generateCandidate(
       await checkArtifact(result.artifact, data, { signal, update: (stage) => onStage(stage, input.direction) });
       return {
         direction: input.direction,
+        model: result.metrics.model,
         result: {
           artifact: result.artifact,
           metrics: { ...result.metrics, usage: totalUsage, checks: 3, elapsedMs: Math.round(performance.now() - started), repaired: attempts > 1 },
@@ -172,6 +178,7 @@ export async function generateCandidate(
       }
       return {
         direction: input.direction,
+        model: input.expectedModel,
         error: failure.code,
         diagnostic: failure.diagnostic?.slice(0, 300),
         elapsedMs: Math.round(performance.now() - started),

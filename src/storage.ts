@@ -1,7 +1,12 @@
 import { WORKSPACE_REQUEST_LIMIT, type WorkspaceProject, type WorkspaceRevision } from './cloudProtocol';
 import type { DataValue } from './preview';
 import type { Artifact, Candidate, Metrics } from './types';
-import { ProjectKind, RunStatus } from './types';
+import { Action, Direction, ProjectKind, RunStatus } from './types';
+import { PlanPhase, planBrief, type PlanDraft } from './projectPlan';
+import {
+  MAX_GENERATION_REQUEST_BYTES, PLAN_BRIEF_MAX_LENGTH, PLAN_MAX_FEEDBACK_LENGTH,
+  PlanAction, PlanResultKind, validatePlanAnswers, type PlanAnswer, type PlanResult,
+} from './planProtocol';
 
 export { ProjectKind, RunStatus } from './types';
 
@@ -11,6 +16,9 @@ export enum StorageError {
   Missing = 'missing',
   SaveFailed = 'save_failed',
   CloudTooLarge = 'payload_too_large',
+  PlanStale = 'plan_stale',
+  PlanTooLarge = 'plan_too_large',
+  PlanAnswers = 'plan_answers_needed',
 }
 
 export type Version = {
@@ -43,6 +51,7 @@ export type Project = {
   versions: Version[];
   runs: Run[];
   messages: { speaker: 'user' | 'assistant'; text: string; runId: string }[];
+  plan?: PlanDraft;
 };
 
 type CloudWrite = WorkspaceRevision & { body: string };
@@ -192,18 +201,137 @@ export async function createProject(kind: ProjectKind, title = ''): Promise<Proj
   return project;
 }
 
-export async function startRun(id: string, prompt: string): Promise<Run> {
+function assertRunIdle(project: Project): void {
+  const previous = project.runs.at(-1);
+  if (previous?.status === RunStatus.Comparing) throw new Error(StorageError.Busy);
+  if (previous?.status === RunStatus.Running) {
+    if (Date.now() - previous.created < leaseMs) throw new Error(StorageError.Busy);
+    previous.status = RunStatus.Interrupted;
+  }
+}
+
+function appendRun(project: Project, prompt: string): Run {
+  assertRunIdle(project);
+  const run: Run = { id: crypto.randomUUID(), prompt, created: Date.now(), base: project.currentId, status: RunStatus.Running };
+  project.runs.push(run);
+  project.messages.push({ speaker: 'user', text: prompt, runId: run.id });
+  return run;
+}
+
+export function startRun(id: string, prompt: string): Promise<Run> {
+  return modify(id, (project) => appendRun(project, prompt));
+}
+
+function currentPlan(project: Project, id: string): PlanDraft {
+  const draft = project.plan;
+  if (!draft || draft.id !== id || draft.base !== project.currentId) throw new Error(StorageError.PlanStale);
+  return draft;
+}
+
+export function startPlan(id: string, prompt: string): Promise<Project> {
   return modify(id, (project) => {
-    const previous = project.runs.at(-1);
-    if (previous?.status === RunStatus.Comparing) throw new Error(StorageError.Busy);
-    if (previous?.status === RunStatus.Running) {
-      if (Date.now() - previous.created < leaseMs) throw new Error(StorageError.Busy);
-      previous.status = RunStatus.Interrupted;
+    assertRunIdle(project);
+    const baseline = project.versions.find((version) => version.id === project.currentId);
+    project.plan = {
+      id: crypto.randomUUID(), prompt, base: project.currentId, existingSummary: baseline?.artifact.summary || undefined,
+      phase: PlanPhase.Request, questions: [], answers: [], questionIndex: 0,
+      request: { id: crypto.randomUUID(), action: PlanAction.Discover },
+    };
+    return project;
+  });
+}
+
+export function updatePlanAnswers(id: string, planId: string, change: { answer: PlanAnswer } | { index: number }): Promise<Project> {
+  return modify(id, (project) => {
+    const draft = currentPlan(project, planId);
+    if (draft.phase !== PlanPhase.Questions) throw new Error(StorageError.PlanStale);
+    if ('answer' in change) {
+      const answer = change.answer;
+      if (!draft.questions.some((question) => question.id === answer.questionId)) throw new Error(StorageError.PlanStale);
+      draft.answers = [...draft.answers.filter((item) => item.questionId !== answer.questionId), answer];
+    } else if (change.index >= 0 && change.index < draft.questions.length) {
+      draft.questionIndex = change.index;
     }
-    const run: Run = { id: crypto.randomUUID(), prompt, created: Date.now(), base: project.currentId, status: RunStatus.Running };
-    project.runs.push(run);
-    project.messages.push({ speaker: 'user', text: prompt, runId: run.id });
-    return run;
+    return project;
+  });
+}
+
+type PlanContinuation = { retry: string } | { feedback: string } | { skipAll: boolean };
+
+export function requestNextPlan(id: string, planId: string, continuation: PlanContinuation): Promise<Project> {
+  return modify(id, (project) => {
+    const draft = currentPlan(project, planId);
+    let action = PlanAction.Propose;
+    let feedback: string | undefined;
+    if ('retry' in continuation) {
+      const previous = draft.request;
+      if (!previous || previous.id !== continuation.retry || (draft.phase !== PlanPhase.Request && draft.phase !== PlanPhase.Failed)) {
+        throw new Error(StorageError.PlanStale);
+      }
+      ({ action, feedback } = previous);
+    } else if ('feedback' in continuation) {
+      if (draft.phase !== PlanPhase.Review || !draft.proposal) throw new Error(StorageError.PlanStale);
+      feedback = continuation.feedback.trim();
+      if (!feedback || feedback.length > PLAN_MAX_FEEDBACK_LENGTH) throw new Error(StorageError.PlanTooLarge);
+    } else {
+      if (draft.phase !== PlanPhase.Questions) throw new Error(StorageError.PlanStale);
+      const answers = continuation.skipAll
+        ? draft.questions.map(({ id: questionId }) => ({ questionId, optionIds: [], skipped: true }))
+        : draft.answers.map((answer) => ({ ...answer, other: answer.other?.trim() || undefined }));
+      if (!validatePlanAnswers(draft.questions, answers)) throw new Error(StorageError.PlanAnswers);
+      draft.answers = answers;
+    }
+    draft.phase = PlanPhase.Request;
+    draft.request = { id: crypto.randomUUID(), action, feedback };
+    delete draft.error;
+    delete draft.token;
+    return project;
+  });
+}
+
+export function resolvePlanRequest(id: string, planId: string, requestId: string, result: PlanResult | { error: string }): Promise<Project> {
+  return modify(id, (project) => {
+    const draft = currentPlan(project, planId);
+    if (draft.phase !== PlanPhase.Request || draft.request?.id !== requestId) throw new Error(StorageError.PlanStale);
+    // 较早的请求不能覆盖另一标签页更新的问答或方案。
+    if ('error' in result) {
+      draft.phase = PlanPhase.Failed;
+      draft.error = result.error;
+    } else if (result.type === PlanResultKind.Questions) {
+      draft.phase = PlanPhase.Questions;
+      draft.questions = result.questions;
+      draft.answers = [];
+      draft.questionIndex = 0;
+      delete draft.request;
+    } else {
+      draft.phase = PlanPhase.Review;
+      draft.proposal = result.plan;
+      draft.token = crypto.randomUUID();
+    }
+    return project;
+  });
+}
+
+export function approvePlan(id: string, planId: string, token: string): Promise<{ run: Run; previous?: string; brief: string }> {
+  return modify(id, (project) => {
+    const draft = currentPlan(project, planId);
+    if (draft.phase !== PlanPhase.Review || draft.token !== token || !draft.proposal) throw new Error(StorageError.PlanStale);
+    const brief = planBrief(draft);
+    const previous = project.versions.find((version) => version.id === draft.base)?.artifact.html;
+    const payload = {
+      requestId: crypto.randomUUID(), action: previous ? Action.Iterate : Action.Create,
+      direction: Direction.Single, prompt: draft.prompt, html: previous, planBrief: brief,
+    };
+    if (brief.length > PLAN_BRIEF_MAX_LENGTH || new TextEncoder().encode(JSON.stringify(payload)).byteLength > MAX_GENERATION_REQUEST_BYTES) {
+      throw new Error(StorageError.PlanTooLarge);
+    }
+    // 核对可见方案、冻结输入和创建 Run 在同一个事务内，刷新及双击都无法重复批准。
+    const run = appendRun(project, draft.prompt);
+    draft.phase = PlanPhase.Building;
+    draft.runId = run.id;
+    delete draft.token;
+    delete draft.error;
+    return { run, previous, brief };
   });
 }
 
@@ -229,6 +357,12 @@ export function finishRun(id: string, runId: string, status: RunStatus.Failed | 
     if (run?.id === runId && (run.status === RunStatus.Running || run.status === RunStatus.Comparing)) {
       run.status = status;
       run.error = error;
+      const draft = project.plan;
+      if (draft?.phase === PlanPhase.Building && draft.runId === runId) {
+        draft.phase = PlanPhase.Review;
+        draft.token = crypto.randomUUID();
+        draft.error = error ?? status;
+      }
     }
     return project;
   });
@@ -274,6 +408,7 @@ export function commitVersion(id: string, runId: string, artifact: Artifact, dat
     project.currentId = version.id;
     project.title = artifact.title;
     run.status = RunStatus.Done;
+    if (project.plan?.runId === runId) project.plan.phase = PlanPhase.Built;
     delete run.candidates;
     project.messages.push({ speaker: 'assistant', text: artifact.summary, runId });
     return project;

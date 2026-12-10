@@ -40,4 +40,4 @@ export type Metrics = {
 };
 
 export type Result = { artifact: Artifact; metrics: Metrics };
-export type Candidate = { direction: Direction; result?: Result; error?: string; diagnostic?: string; elapsedMs?: number; checks?: number };
+export type Candidate = { direction: Direction; model?: string; result?: Result; error?: string; diagnostic?: string; elapsedMs?: number; checks?: number };

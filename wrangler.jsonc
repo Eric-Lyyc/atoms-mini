@@ -29,6 +29,7 @@
     "PublishedWork": { "type": "durable-object", "storage": "sqlite" }
   },
   "ratelimits": [
+    { "name": "PLAN_RATE_LIMIT", "namespace_id": "1005", "simple": { "limit": 3, "period": 60 } },
     { "name": "WORKSPACE_WRITE_RATE_LIMIT", "namespace_id": "1002", "simple": { "limit": 30, "period": 60 } },
     { "name": "WORKSPACE_IP_RATE_LIMIT", "namespace_id": "1003", "simple": { "limit": 30, "period": 60 } },
     { "name": "PUBLISH_WRITE_RATE_LIMIT", "namespace_id": "1004", "simple": { "limit": 4, "period": 60 } },

@@ -1,0 +1,76 @@
+import {
+  PlanAction, type PlanAnswer, type PlanProposal, type PlanQuestion, type PlanRequest, type PlanResult,
+  PLAN_REQUEST_MAX_BYTES, validatePlanResult,
+} from './planProtocol';
+
+export enum PlanPhase {
+  Request = 'request',
+  Questions = 'questions',
+  Review = 'review',
+  Failed = 'failed',
+  Building = 'building',
+  Built = 'built',
+}
+
+export interface PlanDraft {
+  id: string;
+  prompt: string;
+  base: string | null;
+  existingSummary?: string;
+  phase: PlanPhase;
+  questions: PlanQuestion[];
+  answers: PlanAnswer[];
+  questionIndex: number;
+  proposal?: PlanProposal;
+  token?: string;
+  request?: { id: string; action: PlanAction; feedback?: string };
+  error?: string;
+  runId?: string;
+}
+
+export function planRequest(draft: PlanDraft): PlanRequest {
+  const request = draft.request;
+  if (!request) throw new Error('plan_stale');
+  const base = { requestId: request.id, action: request.action, prompt: draft.prompt, existingSummary: draft.existingSummary };
+  if (request.action === PlanAction.Discover) return base;
+  return {
+    ...base,
+    questions: draft.questions.length ? draft.questions : undefined,
+    answers: draft.questions.length ? draft.answers : undefined,
+    previousPlan: draft.proposal,
+    feedback: request.feedback,
+  };
+}
+
+export async function fetchPlan(draft: PlanDraft, signal: AbortSignal): Promise<PlanResult> {
+  const input = planRequest(draft);
+  const body = JSON.stringify(input);
+  if (new TextEncoder().encode(body).byteLength > PLAN_REQUEST_MAX_BYTES) throw new Error('plan_too_large');
+  const response = await fetch('/api/plan', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body, signal,
+  }).catch(() => {
+    signal.throwIfAborted();
+    throw new Error('stream_interrupted');
+  });
+  const output: unknown = await response.json().catch(() => null);
+  if (!response.ok) {
+    const code = (output as { code?: unknown } | null)?.code;
+    throw new Error(typeof code === 'string' && /^[a-z_]{1,64}$/.test(code) ? code : 'service_unavailable');
+  }
+  const result = validatePlanResult(output, input.action);
+  if (!result) throw new Error('invalid_output');
+  return result;
+}
+
+export function planBrief(draft: PlanDraft): string {
+  const answers = draft.questions.map((question) => {
+    const answer = draft.answers.find((entry) => entry.questionId === question.id);
+    return {
+      question: question.prompt,
+      selected: question.options.filter((option) => answer?.optionIds.includes(option.id)).map((option) => option.label),
+      other: answer?.other,
+      skipped: answer?.skipped,
+    };
+  });
+  return JSON.stringify({ proposal: draft.proposal, answers, feedback: draft.request?.feedback });
+}

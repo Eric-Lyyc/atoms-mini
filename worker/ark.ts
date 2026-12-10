@@ -244,7 +244,17 @@ function streamArk(
   });
 }
 
-export async function generate(request: Request, input: GenerationRequest, model: string, key: string): Promise<Response> {
+type ArkRequest<T> = {
+  payload: object;
+  accepts: 'application/json' | 'text/event-stream';
+  operation: 'planning' | 'generation';
+  consume: (response: Response, lifetime: ReturnType<typeof connectLifetime>, startedAt: number) => T | Promise<T>;
+};
+
+// 规划和构建沿用同一方舟连接与脱敏状态映射，各自校验响应结构。
+export async function requestArk<T>(
+  request: Request, requestId: string, key: string, options: ArkRequest<T>,
+): Promise<T> {
   const startedAt = Date.now();
   const lifetime = connectLifetime(request.signal);
   let upstreamStatus: number | undefined;
@@ -255,25 +265,26 @@ export async function generate(request: Request, input: GenerationRequest, model
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'Accept': 'text/event-stream',
+        'Accept': options.accepts,
         'Authorization': `Bearer ${key}`,
       },
-      body: JSON.stringify(arkPayload(input, model)),
+      body: JSON.stringify(options.payload),
       signal: lifetime.signal,
       // Workers 支持 manual。收到重定向状态时拒绝处理，不把方舟密钥发给新地址。
       redirect: 'manual',
     });
     upstreamStatus = upstream.status;
-    if (!upstream.ok || !upstream.body || mediaType(upstream.headers) !== 'text/event-stream') {
+    if (!upstream.ok || !upstream.body || mediaType(upstream.headers) !== options.accepts) {
       if (await isBillingError(upstream)) {
         upstreamErrorCode = ACCOUNT_OVERDUE;
         throw new GenerationError(ErrorCode.UpstreamBilling, 503);
       }
       // 其余错误正文可能含供应商返回的敏感信息，直接丢弃。
       void upstream.body?.cancel().catch(() => {});
-      throw upstream.ok ? new GenerationError(ErrorCode.StreamInterrupted, 502) : arkError(upstream.status);
+      if (!upstream.ok) throw arkError(upstream.status);
+      throw new GenerationError(options.operation === 'planning' ? ErrorCode.InvalidOutput : ErrorCode.StreamInterrupted, 502);
     }
-    return streamArk(upstream.body, input, model, startedAt, lifetime);
+    return await options.consume(upstream, lifetime, startedAt);
   } catch (error) {
     lifetime.release();
     const failure = asGenerationError(lifetime.signal.aborted ? lifetime.signal.reason : error, ErrorCode.UpstreamUnavailable);
@@ -282,7 +293,16 @@ export async function generate(request: Request, input: GenerationRequest, model
     if (upstreamStatus === undefined && !lifetime.signal.aborted && error instanceof Error) {
       exception = error instanceof TypeError ? 'TypeError' : 'Error';
     }
-    console.info('generation', { status: failure.code, elapsedMs: Date.now() - startedAt, upstreamStatus, upstreamErrorCode, exception });
-    throw new GenerationError(failure.code, failure.status, input.requestId);
+    console.info(options.operation, { status: failure.code, elapsedMs: Date.now() - startedAt, upstreamStatus, upstreamErrorCode, exception });
+    throw new GenerationError(failure.code, failure.status, requestId);
   }
+}
+
+export function generate(request: Request, input: GenerationRequest, model: string, key: string): Promise<Response> {
+  return requestArk(request, input.requestId, key, {
+    payload: arkPayload(input, model),
+    accepts: 'text/event-stream',
+    operation: 'generation',
+    consume: (upstream, lifetime, startedAt) => streamArk(upstream.body!, input, model, startedAt, lifetime),
+  });
 }

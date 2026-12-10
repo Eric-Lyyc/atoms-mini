@@ -57,6 +57,8 @@ test('health and disabled requests avoid the provider and report the comparison 
     generationEnabled: false,
     model: 'doubao-seed-2-1-lite-260915',
     comparisonSequential: true,
+    planningEnabled: false,
+    raceModels: null,
   });
   const response = await worker.fetch(request(), { ...ENV, GENERATION_ENABLED: 'false' });
   assert.equal(response.status, 503);

@@ -1,6 +1,8 @@
 import 'fake-indexeddb/auto';
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { PlanQuestionKind, PlanResultKind } from './planProtocol';
+import { PlanPhase, planRequest } from './projectPlan';
 import {
   createProject, startRun, readProject, saveBusinessData, commitVersion, finishRun,
   ProjectKind, RunStatus, resumePendingRun,
@@ -153,4 +155,90 @@ test('project deletion discards the queued payload and tombstones both late rest
   await cloud.deleteLocalProject(project.id);
   assert.equal((await cloud.listPendingProjectDeletions()).includes(project.id), false);
   assert.equal(await cloud.isProjectDeleted(project.id), true);
+});
+
+test('plan can be approved exactly once for the visible proposal and current project version', async () => {
+  const store = await import('./storage');
+  const project = await store.createProject(ProjectKind.Real);
+  const waiting = await store.startPlan(project.id, 'Build a counter');
+  const request = waiting.plan?.request;
+  assert.ok(waiting.plan && request);
+  const plan = { title: 'Counter', overview: 'Count items', decisions: ['Use one counter'], steps: ['Add buttons'], acceptance: ['Count changes'] };
+  const reviewed = await store.resolvePlanRequest(project.id, waiting.plan.id, request.id, { type: PlanResultKind.Plan, plan });
+  assert.ok(reviewed.plan?.token);
+  await assert.rejects(store.approvePlan(project.id, reviewed.plan.id, 'stale token'), /plan_stale/);
+  assert.equal((await store.readProject(project.id)).runs.length, 0);
+  const approvals = await Promise.allSettled([
+    store.approvePlan(project.id, reviewed.plan.id, reviewed.plan.token),
+    store.approvePlan(project.id, reviewed.plan.id, reviewed.plan.token),
+  ]);
+  assert.equal(approvals.filter((result) => result.status === 'fulfilled').length, 1);
+  assert.equal((await store.readProject(project.id)).runs.length, 1);
+});
+
+test('edited or deleted project rejects an earlier plan response and approval', async () => {
+  const store = await import('./storage');
+  const plan = { title: 'Counter', overview: 'Clear goal', decisions: ['Decision'], steps: ['Step'], acceptance: ['Check'] };
+  const project = await store.createProject(ProjectKind.Real);
+  const waiting = await store.startPlan(project.id, 'Build a counter');
+  assert.ok(waiting.plan?.request);
+  const reviewed = await store.resolvePlanRequest(project.id, waiting.plan.id, waiting.plan.request.id, { type: PlanResultKind.Plan, plan });
+  assert.ok(reviewed.plan?.token);
+  const direct = await store.startRun(project.id, 'Build something else');
+  await store.commitVersion(project.id, direct.id, artifact, 0, { model: 'test', elapsedMs: 0, checks: 3 });
+  await assert.rejects(store.approvePlan(project.id, reviewed.plan.id, reviewed.plan.token), /plan_stale/);
+  const next = await store.startPlan(project.id, 'Modify the counter');
+  assert.ok(next.plan?.request);
+  await store.deleteLocalProject(project.id);
+  await assert.rejects(store.resolvePlanRequest(project.id, next.plan.id, next.plan.request.id, { type: PlanResultKind.Plan, plan }), /missing/);
+});
+
+
+test('plan drafts retain normalized answers through errors and freeze them only on approval', async () => {
+  const store = await import('./storage');
+  const project = await store.createProject(ProjectKind.Real);
+  const opening = await store.startPlan(project.id, 'Make a budget tracker');
+  assert.ok(opening.plan?.request);
+  const planId = opening.plan.id;
+  const input = await store.resolvePlanRequest(project.id, planId, opening.plan.request.id, {
+    type: PlanResultKind.Questions,
+    questions: [{
+      id: 'formats', prompt: 'Choose supported formats', kind: PlanQuestionKind.Multiple,
+      options: [{ id: 'csv', label: 'CSV' }, { id: 'json', label: 'JSON' }],
+    }, {
+      id: 'medium', prompt: 'Choose a layout', kind: PlanQuestionKind.Single,
+      options: [{ id: 'table', label: 'Table' }, { id: 'cards', label: 'Cards' }],
+    }],
+  });
+  assert.equal(input.plan?.phase, PlanPhase.Questions);
+  await store.updatePlanAnswers(project.id, planId, { answer: { questionId: 'formats', optionIds: ['csv'], other: ' Offline ' } });
+  await assert.rejects(store.requestNextPlan(project.id, planId, { skipAll: false }), /plan_answers_needed/);
+  await store.updatePlanAnswers(project.id, planId, { answer: { questionId: 'medium', optionIds: [], skipped: true } });
+  const proposal = await store.requestNextPlan(project.id, planId, { skipAll: false });
+  assert.ok(proposal.plan?.request);
+  const initialRequest = proposal.plan.request.id;
+  assert.deepEqual(planRequest(proposal.plan).answers?.map((answer) => answer.other), ['Offline', undefined]);
+  await store.resolvePlanRequest(project.id, planId, initialRequest, { error: 'service_unavailable' });
+  assert.equal((await store.readProject(project.id)).runs.length, 0);
+  const retried = await store.requestNextPlan(project.id, planId, { retry: initialRequest });
+  assert.ok(retried.plan?.request);
+  assert.notEqual(retried.plan.request.id, initialRequest);
+  await assert.rejects(store.resolvePlanRequest(project.id, planId, initialRequest, { error: 'old' }), /plan_stale/);
+  const reviewed = await store.resolvePlanRequest(project.id, planId, retried.plan.request.id, {
+    type: PlanResultKind.Plan,
+    plan: { title: 'Budget tracker', overview: 'Track costs', decisions: ['Offline friendly'], steps: ['Add a total'], acceptance: ['Save a row'] },
+  });
+  assert.ok(reviewed.plan?.token);
+  const approved = await store.approvePlan(project.id, planId, reviewed.plan.token);
+  const brief = JSON.parse(approved.brief);
+  assert.deepEqual(brief.answers, [
+    { question: 'Choose supported formats', selected: ['CSV'], other: 'Offline' },
+    { question: 'Choose a layout', selected: [], skipped: true },
+  ]);
+  await store.finishRun(project.id, approved.run.id, RunStatus.Interrupted);
+  const recovered = await store.readProject(project.id);
+  assert.equal(recovered.plan?.phase, PlanPhase.Review);
+  assert.equal(recovered.plan?.error, RunStatus.Interrupted);
+  assert.notEqual(recovered.plan?.token, reviewed.plan.token);
+  assert.equal(recovered.runs.length, 1);
 });

@@ -12,7 +12,7 @@
     "lint": "tsc --noEmit --pretty false",
     "typecheck": "tsc --noEmit",
     "test": "node --import tsx --test \"src/**/*.test.ts\" \"worker/**/*.test.ts\"",
-    "deploy": "npm run build && wrangler deploy",
+    "deploy": "node scripts/check-deploy-branch.mjs && npm run build && wrangler deploy",
     "test:browser": "node scripts/browser-smoke.mjs"
   },
   "dependencies": {
