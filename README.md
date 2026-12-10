@@ -31,7 +31,7 @@ npx wrangler login
 npm run deploy
 ```
 
-先部署公开示例。使用 `npx wrangler secret put LLM_API_KEY` 将方舟密钥写入 Cloudflare Secret，再执行 `npx wrangler deploy --var GENERATION_ENABLED:true`。模型实例在 `wrangler.jsonc` 的 `LLM_MODEL` 中配置，上游固定为火山方舟北京端点。
+先部署公开示例。使用 `npx wrangler secret put LLM_API_KEY` 将方舟密钥写入 Cloudflare Secret，再执行 `npx wrangler deploy --var GENERATION_ENABLED:true`。默认模型为豆包 Seed 2.0 Mini（`doubao-seed-2-0-mini-260428`），在 `wrangler.jsonc` 的 `LLM_MODEL` 中配置。上游固定为火山方舟北京端点。
 
 使用 `/api/health` 确认启停状态和模型。使用 `--var COMPARISON_SEQUENTIAL:true` 可以将赛马切换为顺序请求。停止真实生成时，执行 `npx wrangler deploy --var GENERATION_ENABLED:false`。
 

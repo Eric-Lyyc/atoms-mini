@@ -55,7 +55,7 @@ test('health and disabled requests avoid the provider and report the comparison 
   assert.deepEqual(await health.json(), {
     ok: true,
     generationEnabled: false,
-    model: 'doubao-seed-2-1-lite-260915',
+    model: 'doubao-seed-2-0-mini-260428',
     comparisonSequential: true,
   });
   const response = await worker.fetch(request(), { ...ENV, GENERATION_ENABLED: 'false' });
@@ -138,6 +138,7 @@ test('SSE handles split UTF-8, CRLF, multi-line fields and final usage with a fi
   assert.deepEqual(payload.stream_options, { include_usage: true });
   assert.deepEqual(payload.response_format.json_schema.schema.required, ['title', 'plan', 'summary', 'html', 'limitations']);
   assert.match(payload.messages[0].content, /window\.AtomsData\.load\(\)/);
+  assert.match(payload.messages[0].content, /label 的 for 属性与控件唯一 id 显式关联/);
   assert.equal(String(init?.body).includes(TEST_KEY), false);
   assert.equal(String(init?.body).includes(REQUEST_ID), false);
   assert.equal(JSON.stringify(log.mock.calls).includes(ARTIFACT), false);

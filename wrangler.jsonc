@@ -12,7 +12,7 @@
   "vars": {
     "GENERATION_ENABLED": "false",
     "COMPARISON_SEQUENTIAL": "false",
-    "LLM_MODEL": "doubao-seed-2-1-lite-260915"
+    "LLM_MODEL": "doubao-seed-2-0-mini-260428"
   },
   "ratelimits": [
     {

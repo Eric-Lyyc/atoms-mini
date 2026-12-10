@@ -9,7 +9,7 @@ interface Env {
   GENERATION_RATE_LIMIT?: { limit(input: { key: string }): Promise<{ success: boolean }> };
 }
 
-const DEFAULT_MODEL = 'doubao-seed-2-1-lite-260915';
+const DEFAULT_MODEL = 'doubao-seed-2-0-mini-260428';
 const JSON_HEADERS = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' };
 
 function jsonError(error: GenerationError, extraHeaders?: HeadersInit): Response {
