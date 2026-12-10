@@ -260,7 +260,8 @@ export async function generate(request: Request, input: GenerationRequest, model
       },
       body: JSON.stringify(arkPayload(input, model)),
       signal: lifetime.signal,
-      redirect: 'error',
+      // Workers 支持 manual。收到重定向状态时拒绝处理，不把方舟密钥发给新地址。
+      redirect: 'manual',
     });
     upstreamStatus = upstream.status;
     if (!upstream.ok || !upstream.body || mediaType(upstream.headers) !== 'text/event-stream') {

@@ -130,7 +130,7 @@ test('SSE handles split UTF-8, CRLF, multi-line fields and final usage with a fi
   const [url, init] = upstream.mock.calls[0].arguments;
   assert.equal(url, 'https://ark.cn-beijing.volces.com/api/v3/chat/completions');
   assert.equal(new Headers(init?.headers).get('Authorization'), `Bearer ${TEST_KEY}`);
-  assert.equal(init?.redirect, 'error');
+  assert.equal(init?.redirect, 'manual');
   assert.equal(typeof init?.body, 'string');
   const payload = JSON.parse(init?.body as string);
   assert.equal(payload.model, MODEL);
@@ -220,6 +220,18 @@ test('non-SSE provider success response is rejected without consuming its body',
   const response = await worker.fetch(request(), ENV);
   assert.equal(response.status, 502);
   assert.deepEqual(await response.json(), { code: ErrorCode.StreamInterrupted, requestId: REQUEST_ID });
+});
+
+test('Ark redirects are surfaced as an error without following the location', async (t) => {
+  t.mock.method(console, 'info', () => {});
+  const upstream = t.mock.method(globalThis, 'fetch', async (_url: unknown, _init?: RequestInit) =>
+    new Response(null, { status: 307, headers: { Location: 'https://unrelated.example' } }));
+
+  const response = await worker.fetch(request(), ENV);
+  assert.equal(upstream.mock.callCount(), 1);
+  assert.equal(upstream.mock.calls[0].arguments[1]?.redirect, 'manual');
+  assert.equal(response.status, 502);
+  assert.deepEqual(await response.json(), { code: ErrorCode.UpstreamRejected, requestId: REQUEST_ID });
 });
 
 test('timeout cancels a stalled upstream stream and sends one terminal error', async (t) => {
