@@ -50,6 +50,14 @@ h1, h2, p { margin: 0; }
 .nav-item { width: 100%; min-height: 41px; display: flex; align-items: center; gap: 10px; border: 0; border-radius: 9px; padding: 8px 10px; background: transparent; color: #51546c; text-align: left; font-weight: 560; }
 .nav-item:hover, .nav-item.selected { background: #eceafa; color: #4234b5; }
 .nav-item span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sidebar-project { display: flex; align-items: center; gap: 2px; }
+.sidebar-project .nav-item { flex: 1; min-width: 0; }
+.sidebar-project .nav-item svg { flex: none; }
+.delete-project:hover:not(:disabled) { color: #942a45; background: #fff0f3; }
+.cloud-deletions { display: grid; gap: 5px; padding: 5px 10px; font-size: 12px; color: var(--muted); }
+.cloud-deletions .button { justify-self: start; padding: 4px 7px; font-size: 12px; }
+.button.danger { background: #a92645; color: #fff; border-color: #a92645; }
+.button.danger:hover:not(:disabled) { background: #92203b; }
 .nav-heading { display: flex; align-items: center; justify-content: space-between; font-size: 11px; font-weight: 700; color: #676a80; padding: 20px 10px 8px; }
 .nav-heading span { color: #6b6b83; }
 .nav-empty, .local-info { font-size: 12px; color: #666a84; padding: 5px 10px; }

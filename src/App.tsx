@@ -3,7 +3,7 @@ import type { FormEvent, KeyboardEvent } from 'react';
 import {
   ArrowDownToLine, ArrowUp, ArrowUpRight, Box, Check, Code2, Columns2, Copy, Cloud,
   FlaskConical, Folder, GitCompareArrows, History, LayoutTemplate, ListTodo, Menu,
-  Monitor, PanelTop, RefreshCw, Smartphone, Sparkles, SplitSquareHorizontal, Square, Terminal, X,
+  Monitor, PanelTop, RefreshCw, Smartphone, Sparkles, SplitSquareHorizontal, Square, Terminal, Trash2, X,
 } from 'lucide-react';
 import { Stage } from './agent';
 import { errorText, t } from './copy';
@@ -12,7 +12,7 @@ import { PublishButton } from './PublishButton';
 import { CloudErrorCode, CloudSyncStatus } from './cloudWorkspace';
 import { standaloneHtml } from './preview';
 import type { DataValue } from './preview';
-import type { Project, Version } from './storage';
+import { StorageError, type Project, type Version } from './storage';
 import { Direction, ProjectKind, RunStatus } from './types';
 import type { Candidate, Metrics } from './types';
 import { useWorkspace } from './useWorkspace';
@@ -128,6 +128,42 @@ function Controls({ state }: { state: Workspace }) {
 }
 
 function Sidebar({ state, show, dismiss }: { state: Workspace; show: boolean; dismiss: () => void }) {
+  const [target, setTarget] = useState<Project | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [failure, setFailure] = useState('');
+  const dialog = useRef<HTMLDialogElement>(null);
+  const opening = useRef<HTMLButtonElement>(null);
+  const pending = useRef(false);
+
+  useEffect(() => {
+    if (target) dialog.current?.showModal();
+  }, [target]);
+
+  function cancelDelete() {
+    if (pending.current) return;
+    dialog.current?.close();
+    setTarget(null);
+    opening.current?.focus();
+  }
+
+  async function confirmDelete() {
+    if (!target || pending.current) return;
+    pending.current = true;
+    setDeleting(true);
+    setFailure('');
+    try {
+      await state.removeProject(target.id);
+      dialog.current?.close();
+      setTarget(null);
+      if (state.projectId === target.id) dismiss();
+    } catch (error) {
+      setFailure(error instanceof Error && error.message === StorageError.Busy ? t('busy') : t('deleteProjectFailed'));
+    } finally {
+      pending.current = false;
+      setDeleting(false);
+    }
+  }
+
   return <aside className={'sidebar' + (show ? ' expanded' : '')}>
     <nav aria-label={t('projects')}>
       <button className={'nav-item' + (!state.projectId ? ' selected' : '')} type="button" onClick={() => { state.open(); dismiss(); }}>
@@ -135,13 +171,41 @@ function Sidebar({ state, show, dismiss }: { state: Workspace; show: boolean; di
       </button>
       <div className="nav-heading">{t('projects')} <span>{state.projects.length}</span></div>
       {!state.projects.length && <p className="nav-empty">{t('projectsEmpty')}</p>}
-      {state.projects.map((project) => <button
-        className={'nav-item project-link' + (project.id === state.projectId ? ' selected' : '')}
-        type="button" key={project.id} onClick={() => { state.open(project.id); dismiss(); }}
-        title={displayName(project)}
-      >{project.kind === ProjectKind.Replay ? <FlaskConical size={16}/> : <Folder size={16}/>}<span>{displayName(project)}</span></button>)}
+      {state.projects.map((project) => <div className="sidebar-project" key={project.id}>
+        <button className={'nav-item project-link' + (project.id === state.projectId ? ' selected' : '')}
+          type="button" onClick={() => { state.open(project.id); dismiss(); }} title={displayName(project)}>
+          {project.kind === ProjectKind.Replay ? <FlaskConical size={16}/> : <Folder size={16}/>}<span>{displayName(project)}</span>
+        </button>
+        <button type="button" className="icon-button delete-project" title={t('deleteProject')}
+          aria-label={t('deleteProject') + ' ' + displayName(project)} onClick={(event) => {
+            opening.current = event.currentTarget;
+            setFailure('');
+            setTarget(project);
+          }}><Trash2 size={15}/></button>
+      </div>)}
     </nav>
-    <p className="local-info"><Box size={14}/>{t('localData')}</p>
+    <div>
+      {state.pendingDeletions > 0 && <div className="cloud-deletions" role="status">
+        <span>{state.pendingDeletions} {t('pendingDelete')}</span>
+        <button type="button" className="button soft" disabled={!state.online} onClick={state.retryDeletions}>{t('retryDelete')}</button>
+      </div>}
+      <p className="local-info"><Box size={14}/>{t('localData')}</p>
+    </div>
+    {target && <dialog ref={dialog} className="publish-dialog" aria-labelledby="delete-project-title"
+      aria-describedby="delete-project-scope" onCancel={(event) => { event.preventDefault(); cancelDelete(); }}>
+      <div className="publish-content">
+        <h2 id="delete-project-title">{t('deleteProject')}</h2>
+        <strong className="publish-work-title">{displayName(target)}</strong>
+        <p id="delete-project-scope">{t('deleteProjectScope')} {t('deletePublishedScope')}</p>
+        {failure && <div className="error" role="alert">{failure}</div>}
+        <div className="publish-actions">
+          <button type="button" className="button soft" autoFocus disabled={deleting} onClick={cancelDelete}>{t('cancel')}</button>
+          <button type="button" className="button danger" disabled={deleting} onClick={() => void confirmDelete()}>
+            {deleting ? t('deletingProject') : t('confirmDeleteProject')}
+          </button>
+        </div>
+      </div>
+    </dialog>}
   </aside>;
 }
 

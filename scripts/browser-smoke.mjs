@@ -310,7 +310,58 @@ try {
     await recovery.close();
   }
 
-  console.log('Browser smoke passed: input/IME, save, two iterations, restore, compare A+B and partial failure, private data stays out of model repair, comparison and project save retries, current project survives stale load, file export, offline replay, 390px layout, sidebar cleanup and deep-link cloud recovery.');
+  const removal = await browser.newContext();
+  try {
+    let deleteRequests = 0;
+    let deletionAvailable = false;
+    await removal.route('**/api/workspace/projects/**', (route) => {
+      if (route.request().method() !== 'DELETE') return route.continue();
+      deleteRequests += 1;
+      return deletionAvailable ? route.fulfill({ json: { deleted: true } })
+        : route.fulfill({ status: 503, json: { code: 'service_unavailable' } });
+    });
+    const owner = await removal.newPage();
+    await owner.goto(service);
+    await owner.getByRole('button', { name: '试用示例' }).click();
+    await owner.frameLocator('.stage-pane iframe').getByRole('textbox', { name: '新任务' }).waitFor();
+    const observer = await removal.newPage();
+    await observer.goto(owner.url());
+    await observer.frameLocator('.stage-pane iframe').getByRole('textbox', { name: '新任务' }).waitFor();
+
+    const remove = owner.getByRole('button', { name: '删除项目 Studio 待办', exact: true });
+    await remove.click();
+    const confirmation = owner.getByRole('dialog', { name: '删除项目' });
+    await confirmation.getByText(/已发布的作品链接仍可访问/).waitFor();
+    await confirmation.getByRole('button', { name: '取消' }).click();
+    await owner.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === '删除项目 Studio 待办');
+    assert.equal(deleteRequests, 0);
+
+    await removal.setOffline(true);
+    await remove.click();
+    await confirmation.getByRole('button', { name: '确认删除' }).click();
+    await owner.getByRole('heading', { name: homeTitle, exact: true }).waitFor();
+    await observer.getByRole('heading', { name: homeTitle, exact: true }).waitFor();
+    await owner.getByText('1 个项目待从云端删除').waitFor();
+    assert.equal(await remove.count(), 0);
+    assert.equal(deleteRequests, 0);
+
+    await owner.close();
+    await observer.close();
+    await removal.setOffline(false);
+    const reopened = await removal.newPage();
+    const failedDelete = reopened.waitForResponse((response) => response.request().method() === 'DELETE' && response.status() === 503);
+    await reopened.goto(service);
+    await reopened.getByText('1 个项目待从云端删除').waitFor();
+    await failedDelete;
+    deletionAvailable = true;
+    await reopened.getByRole('button', { name: '重试删除' }).click();
+    await reopened.getByText('1 个项目待从云端删除').waitFor({ state: 'hidden' });
+    assert.equal(await reopened.getByRole('button', { name: '删除项目 Studio 待办', exact: true }).count(), 0);
+  } finally {
+    await removal.close();
+  }
+
+  console.log('Browser smoke passed: input/IME, save, two iterations, restore, compare A+B and partial failure, private data stays out of model repair, comparison and project save retries, current project survives stale load, file export, offline replay, 390px layout, sidebar cleanup, deep-link cloud recovery, and cross-tab offline deletion retries.');
 } catch (error) {
   console.error('Browser smoke error:', {
     url: page.url(),

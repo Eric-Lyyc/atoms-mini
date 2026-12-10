@@ -134,3 +134,23 @@ test('automatic cloud replacement invalidates a preview of the previously synced
   await assert.rejects(cloud.saveBusinessData(project.id, versionId, saved.dataRevision, { branch: 'stale iframe' }), /conflict/);
   assert.deepEqual((await cloud.readProject(project.id)).data, { branch: 'cloud' });
 });
+
+test('project deletion discards the queued payload and tombstones both late restore paths', async () => {
+  const cloud = await import('./storage');
+  const project = await cloud.createProject(ProjectKind.Real, 'Delete fixture');
+  const outbox = await cloud.prepareCloudWrite(project.id);
+  assert.ok(outbox);
+  const remote = { revision: 2, mutationId: crypto.randomUUID(), project };
+  await cloud.deleteLocalProject(project.id);
+  assert.equal(await cloud.isProjectDeleted(project.id), true);
+  assert.equal((await cloud.listProjects()).some((item) => item.id === project.id), false);
+  assert.equal(await cloud.prepareCloudWrite(project.id), undefined);
+  assert.equal(await cloud.confirmCloudWrite(project.id, outbox), false);
+  assert.equal(await cloud.applyCloudProject(remote), undefined);
+  assert.equal(await cloud.resolveCloudConflict(remote), undefined);
+  assert.ok((await cloud.listPendingProjectDeletions()).includes(project.id));
+  await cloud.confirmProjectDeletion(project.id);
+  await cloud.deleteLocalProject(project.id);
+  assert.equal((await cloud.listPendingProjectDeletions()).includes(project.id), false);
+  assert.equal(await cloud.isProjectDeleted(project.id), true);
+});

@@ -18,6 +18,7 @@ interface ObjectNamespace {
 interface StorageReaderWriter {
   get<T>(key: string): Promise<T | undefined>;
   put<T>(key: string, value: T): Promise<void>;
+  delete(key: string): Promise<boolean>;
 }
 
 export interface ObjectStorage extends StorageReaderWriter {
@@ -39,6 +40,7 @@ export interface CloudEnv {
 const workspaceRoot = '/api/workspace/projects';
 const worksRoot = '/api/works';
 const metadataPrefix = 'meta:';
+const workspaceDeletionPrefix = 'deleted:';
 const workKey = 'work';
 const workspacePageSize = 50;
 const credentialPattern = /^Bearer ([A-Za-z0-9_-]{42}[AEIMQUYcgkosw048])$/;
@@ -91,7 +93,7 @@ async function limited(limiter: RateLimit, key: string): Promise<void> {
 function checkWrite(request: Request, url: URL, enabled: string | undefined): void {
   if (request.headers.get('origin') !== url.origin) throw new GenerationError(ErrorCode.InvalidOrigin, 403);
   if (enabled !== 'true') throw new GenerationError(ErrorCode.WritesDisabled, 503);
-  if (mediaType(request.headers) !== 'application/json') throw new GenerationError(ErrorCode.InvalidContentType, 415);
+  if (request.method !== 'DELETE' && mediaType(request.headers) !== 'application/json') throw new GenerationError(ErrorCode.InvalidContentType, 415);
 }
 
 async function workspaceName(request: Request): Promise<string> {
@@ -123,9 +125,11 @@ export function cloudRequest(request: Request, url: URL, env: CloudEnv): Promise
     return callCloud(async () => {
       const list = path === workspaceRoot;
       if (!list && !uuid(path.slice(workspaceRoot.length + 1))) return invalidRequest(404);
-      if (method !== 'GET' && (list || method !== 'PUT')) return methodNotAllowed(list ? 'GET' : 'GET, PUT');
+      if (method !== 'GET' && (list || (method !== 'PUT' && method !== 'DELETE'))) {
+        return methodNotAllowed(list ? 'GET' : 'GET, PUT, DELETE');
+      }
       const scope = await workspaceName(request);
-      if (method === 'PUT') {
+      if (method !== 'GET') {
         checkWrite(request, url, env.WORKSPACE_SYNC_ENABLED);
         if (!env.WORKSPACE_WRITE_RATE_LIMIT || !env.WORKSPACE_IP_RATE_LIMIT) {
           throw new GenerationError(ErrorCode.ServiceUnavailable, 503);
@@ -209,8 +213,22 @@ export class WorkspaceStore {
         const snapshot = await storage.get<WorkspaceProject>(key);
         return snapshot ? ok(snapshot) : invalidRequest(404);
       }
+      const marker = workspaceDeletionPrefix + id;
+      if (request.method === 'DELETE') {
+        await storage.transaction(async (transaction) => {
+          // 即使未上传过项目也留下标记，防止断线期间排队的首个快照稍后创建同一个 ID。
+          if (await transaction.get<boolean>(marker)) return;
+          await transaction.delete(key);
+          await transaction.delete(metadataPrefix + id);
+          await transaction.put(marker, true);
+        });
+        return ok({ deleted: true });
+      }
       const input = workspaceWrite(await readRequestJson(request, WORKSPACE_REQUEST_LIMIT), id);
       const result = await storage.transaction(async (transaction) => {
+        if (await transaction.get<boolean>(marker)) {
+          throw new GenerationError(ErrorCode.WorkspaceProjectDeleted, 410);
+        }
         const stored = await transaction.get<WorkspaceRevision>(metadataPrefix + id);
         const ack = { revision: input.revision, mutationId: input.mutationId };
         if (stored?.revision === ack.revision && stored.mutationId === ack.mutationId) return ack;

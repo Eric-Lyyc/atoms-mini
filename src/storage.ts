@@ -47,15 +47,23 @@ export type Project = {
 
 type CloudWrite = WorkspaceRevision & { body: string };
 type CloudState = WorkspaceRevision & { id: string; confirmedRevision: number; upload?: CloudWrite };
+type ProjectDeletion = { id: string; confirmed: boolean };
 
 const storeName = 'projects';
 const cloudStoreName = 'cloudProjects';
+const projectDeletionPrefix = 'deleted:';
 const projectEvents = new EventTarget();
 
 export function onProjectChange(listener: (id: string) => void): () => void {
   const receive = (event: Event) => listener((event as CustomEvent<string>).detail);
   projectEvents.addEventListener('stored', receive);
   return () => projectEvents.removeEventListener('stored', receive);
+}
+
+export function onProjectDeletion(listener: (id: string) => void): () => void {
+  const receive = (event: Event) => listener((event as CustomEvent<string>).detail);
+  projectEvents.addEventListener('deleted', receive);
+  return () => projectEvents.removeEventListener('deleted', receive);
 }
 
 function projectChanged(id: string): void {
@@ -67,10 +75,11 @@ let connection: Promise<IDBDatabase> | undefined;
 
 function open(): Promise<IDBDatabase> {
   connection ??= new Promise((resolve, reject) => {
-    const request = indexedDB.open('atoms-mini', 2);
+    // 升级将关闭仍按 v2 恢复项目的页面连接，避免旧页面绕过删除标记。
+    const request = indexedDB.open('atoms-mini', 3);
     request.onupgradeneeded = (event) => {
       if (event.oldVersion === 0) request.result.createObjectStore(storeName, { keyPath: 'id' });
-      request.result.createObjectStore(cloudStoreName, { keyPath: 'id' });
+      if (event.oldVersion < 2) request.result.createObjectStore(cloudStoreName, { keyPath: 'id' });
     };
     request.onsuccess = () => {
       request.result.onversionchange = () => {
@@ -280,6 +289,47 @@ export function saveBusinessData(id: string, versionId: string, revision: number
   });
 }
 
+function deletionKey(id: string): string {
+  return projectDeletionPrefix + id;
+}
+
+export async function deleteLocalProject(id: string, confirmed = false): Promise<void> {
+  await projectTransaction(async (projects, cloud) => {
+    const existing = await requestValue<ProjectDeletion | undefined>(cloud.get(deletionKey(id)));
+    const latest = (await requestValue<Project | undefined>(projects.get(id)))?.runs.at(-1);
+    if (!confirmed && latest?.status === RunStatus.Running && Date.now() - latest.created < leaseMs) {
+      throw new Error(StorageError.Busy);
+    }
+    // 项目和上传记录都可能包含完整数据。移除它们时只留下可恢复补删的标记。
+    await requestValue(projects.delete(id));
+    await requestValue(cloud.delete(id));
+    await requestValue(cloud.put({ id: deletionKey(id), confirmed: confirmed || existing?.confirmed === true } satisfies ProjectDeletion));
+  });
+  projectEvents.dispatchEvent(new CustomEvent('deleted', { detail: id }));
+}
+
+export async function isProjectDeleted(id: string): Promise<boolean> {
+  const database = await open();
+  const store = database.transaction(cloudStoreName).objectStore(cloudStoreName);
+  return (await requestValue<ProjectDeletion | undefined>(store.get(deletionKey(id)))) !== undefined;
+}
+
+export async function listPendingProjectDeletions(): Promise<string[]> {
+  const database = await open();
+  const store = database.transaction(cloudStoreName).objectStore(cloudStoreName);
+  const range = IDBKeyRange.bound(projectDeletionPrefix, projectDeletionPrefix + '\uffff');
+  const rows = await requestValue<ProjectDeletion[]>(store.getAll(range));
+  return rows.filter((marker) => !marker.confirmed).map((marker) => marker.id.slice(projectDeletionPrefix.length));
+}
+
+export function confirmProjectDeletion(id: string): Promise<void> {
+  return projectTransaction(async (_projects, cloud) => {
+    const key = deletionKey(id);
+    const marker = await requestValue<ProjectDeletion | undefined>(cloud.get(key));
+    if (marker && !marker.confirmed) await requestValue(cloud.put({ ...marker, confirmed: true }));
+  });
+}
+
 export async function listProjectIds(): Promise<string[]> {
   return (await query((store) => store.getAllKeys())) as string[];
 }
@@ -343,6 +393,7 @@ function restoredProject(remote: Project, local?: Project): Project {
 export function applyCloudProject(snapshot: WorkspaceProject): Promise<Project | undefined> {
   return projectTransaction(async (projects, cloud) => {
     const id = snapshot.project.id;
+    if (await requestValue<ProjectDeletion | undefined>(cloud.get(deletionKey(id)))) return undefined;
     const [local, state] = await Promise.all([
       requestValue<Project | undefined>(projects.get(id)),
       requestValue<CloudState | undefined>(cloud.get(id)),
@@ -359,6 +410,7 @@ export function applyCloudProject(snapshot: WorkspaceProject): Promise<Project |
 export function resolveCloudConflict(snapshot: WorkspaceProject): Promise<{ copyId: string; project: Project } | undefined> {
   return projectTransaction(async (projects, cloud) => {
     const id = snapshot.project.id;
+    if (await requestValue<ProjectDeletion | undefined>(cloud.get(deletionKey(id)))) return undefined;
     const [local, state] = await Promise.all([
       requestValue<Project | undefined>(projects.get(id)),
       requestValue<CloudState | undefined>(cloud.get(id)),
