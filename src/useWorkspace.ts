@@ -9,7 +9,7 @@ import {
 } from './storage';
 import type { Project, Run, Version } from './storage';
 import { Direction, ProjectKind, RunStatus } from './types';
-import type { Result } from './types';
+import type { Candidate, Result } from './types';
 import { t } from './copy';
 
 export type Health = {
@@ -18,7 +18,9 @@ export type Health = {
   model?: string;
   comparisonSequential?: boolean;
 };
-type Attempt = { projectId: string; runId: string; result: Result; restoredFrom?: string };
+type Attempt = { projectId: string; runId: string } & (
+  { result: Result; restoredFrom?: string } | { candidates: Candidate[]; sequential: boolean }
+);
 type Activity = { id: string; start: number; stages: Partial<Record<Direction, Stage>> };
 
 function projectLocation() {
@@ -122,23 +124,25 @@ export function useWorkspace() {
     return next;
   }
 
-  async function exclusive(work: (signal: AbortSignal) => Promise<void>, projectId?: string) {
+  async function exclusive(work: (signal: AbortSignal, setOwner: (id: string) => void) => Promise<void>, lockProjectId?: string) {
     if (inFlight.current) return;
     const controller = new AbortController();
     inFlight.current = controller;
     setBusy(true);
     setError('');
+    let ownerId = lockProjectId ?? projectLocation();
+    const execute = () => work(controller.signal, (id) => { ownerId = id; });
     try {
-      if (projectId && navigator.locks) {
-        await navigator.locks.request(projectLock(projectId), { ifAvailable: true }, async (lock) => {
+      if (lockProjectId && navigator.locks) {
+        await navigator.locks.request(projectLock(lockProjectId), { ifAvailable: true }, async (lock) => {
           if (!lock) throw new Error('busy');
-          await work(controller.signal);
+          await execute();
         });
       } else {
-        await work(controller.signal);
+        await execute();
       }
     } catch (failure) {
-      setError(controller.signal.aborted ? 'interrupted' : errorCode(failure));
+      if (projectLocation() === ownerId) setError(controller.signal.aborted ? 'interrupted' : errorCode(failure));
     } finally {
       inFlight.current = null;
       setActivity(null);
@@ -154,14 +158,20 @@ export function useWorkspace() {
   }
 
   async function persist(attempt: Attempt, signal: AbortSignal) {
-    const latest = await readProject(attempt.projectId);
-    // 回放全部代码已随首屏加载，断网首次打开时使用同一验证器的本地实现。
-    await checkArtifact(attempt.result.artifact, latest.data, { signal, replay: latest.kind === ProjectKind.Replay });
-    signal.throwIfAborted();
     try {
-      apply(await commitVersion(latest.id, attempt.runId, attempt.result.artifact, latest.dataRevision, attempt.result.metrics, attempt.restoredFrom));
+      if ('candidates' in attempt) {
+        signal.throwIfAborted();
+        apply(await saveCandidates(attempt.projectId, attempt.runId, attempt.candidates, attempt.sequential));
+      } else {
+        const latest = await readProject(attempt.projectId);
+        // 回放随首屏加载，离线使用同一验证器。正式版本以最新业务数据再次检查。
+        await checkArtifact(attempt.result.artifact, latest.data, { signal, replay: latest.kind === ProjectKind.Replay });
+        signal.throwIfAborted();
+        apply(await commitVersion(latest.id, attempt.runId, attempt.result.artifact, latest.dataRevision, attempt.result.metrics, attempt.restoredFrom));
+      }
     } catch (failure) {
-      if (errorCode(failure) === 'save_failed' || errorCode(failure) === 'conflict') {
+      const code = errorCode(failure);
+      if (code === StorageError.SaveFailed || code === StorageError.Conflict) {
         makePending(attempt.projectId, attempt);
       }
       throw failure;
@@ -187,8 +197,9 @@ export function useWorkspace() {
   async function generate(race: boolean) {
     const prompt = draft.trim();
     if (!prompt || !health?.generationEnabled || !online || pending || project?.kind === ProjectKind.Replay) return;
-    await exclusive(async (signal) => {
+    await exclusive(async (signal, setOwner) => {
       const target = await openTarget(ProjectKind.Real, project);
+      setOwner(target.id);
       const execute = () => withRun(target, prompt, signal, async (run) => {
         const current = await readProject(target.id);
         const previous = current.versions.find((version) => version.id === run.base)?.artifact.html;
@@ -206,12 +217,8 @@ export function useWorkspace() {
         const results = sequential ? [await candidate(Direction.A), await candidate(Direction.B)] : await Promise.all(directions.map(candidate));
         signal.throwIfAborted();
         if (race) {
-          apply(await saveCandidates(target.id, run.id, results, sequential));
-          if (!results.some((item) => item.result)) {
-            await finishRun(target.id, run.id, RunStatus.Failed, results[0]?.error).then(apply);
-            throw new GenerationError(results[0]?.error ?? 'invalid_output');
-          }
-          setDraft('');
+          if (!results.some((item) => item.result)) throw new GenerationError(results[0]?.error ?? 'invalid_output');
+          await persist({ projectId: target.id, runId: run.id, candidates: results, sequential }, signal);
           return;
         }
         const outcome = results[0];
@@ -225,8 +232,9 @@ export function useWorkspace() {
   }
 
   async function openReplay() {
-    await exclusive(async (signal) => {
+    await exclusive(async (signal, setOwner) => {
       const target = await openTarget(ProjectKind.Replay);
+      setOwner(target.id);
       const execute = () => withRun(target, t('replayButton'), signal, (run) =>
         persist({ projectId: target.id, runId: run.id, result: replay() }, signal));
       if (navigator.locks) await navigator.locks.request(projectLock(target.id), execute);
@@ -284,7 +292,7 @@ export function useWorkspace() {
       apply(next);
       return next.dataRevision;
     } catch (failure) {
-      setError(errorCode(failure));
+      if (projectLocation() === id) setError(errorCode(failure));
       throw failure;
     }
   }

@@ -283,7 +283,7 @@ function StagePane({ state, project, viewing, onViewing }: { state: Workspace; p
 
   function change(view: View) {
     setFailure('');
-    if (view === View.Versions) setHistoric(null);
+    if (view !== View.Code) setHistoric(null);
     onViewing(view);
   }
 
@@ -297,7 +297,7 @@ function StagePane({ state, project, viewing, onViewing }: { state: Workspace; p
       <div className="stage-actions">
         <button type="button" className="icon-button" title={t('desktop')} aria-label={t('desktop')} aria-pressed={!narrow} onClick={() => setNarrow(false)} disabled={!canExport}><Monitor size={16}/></button>
         <button type="button" className="icon-button" title={t('mobile')} aria-label={t('mobile')} aria-pressed={narrow} onClick={() => setNarrow(true)} disabled={!canExport}><Smartphone size={16}/></button>
-        <button type="button" className="icon-button" title={t('reload')} aria-label={t('reload')} onClick={() => { setReload((key) => key + 1); change(View.Preview); }} disabled={!canExport}><RefreshCw size={15}/></button>
+        <button type="button" className="icon-button" title={t('reload')} aria-label={t('reload')} onClick={() => { setReload((key) => key + 1); setFailure(''); onViewing(historic ? View.Versions : View.Preview); }} disabled={!canExport}><RefreshCw size={15}/></button>
         <span className="toolbar-divider"/>
         <button type="button" className="icon-button download" title={t('download')} aria-label={t('download')} onClick={download} disabled={!canExport}><ArrowDownToLine size={16}/></button>
       </div>

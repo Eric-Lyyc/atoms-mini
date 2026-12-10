@@ -10,6 +10,13 @@ export enum Direction {
   B = 'b',
 }
 
+export enum RepairDiagnostic {
+  ResponseFormat = 'artifact_format_invalid',
+  Html = 'html_validation_failed',
+  Script = 'script_validation_failed',
+  Startup = 'app_startup_failed',
+}
+
 export enum ErrorCode {
   GenerationDisabled = 'generation_disabled',
   InvalidOrigin = 'invalid_origin',
@@ -46,15 +53,19 @@ export interface GenerationRequest {
   direction: Direction;
   prompt: string;
   html?: string;
-  diagnostic?: string;
+  diagnostic?: RepairDiagnostic;
 }
 
 const MAX_REQUEST_BYTES = 192 * 1024;
 const MAX_SOURCE_BYTES = 96 * 1024;
 const MAX_PROMPT_LENGTH = 4_000;
-const MAX_DIAGNOSTIC_LENGTH = 2_000;
 const REQUEST_FIELDS = new Set(['requestId', 'action', 'direction', 'prompt', 'html', 'diagnostic']);
+const REPAIR_DIAGNOSTICS = new Set<unknown>(Object.values(RepairDiagnostic));
 const encoder = new TextEncoder();
+
+function isRepairDiagnostic(value: unknown): value is RepairDiagnostic {
+  return REPAIR_DIAGNOSTICS.has(value);
+}
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -105,13 +116,14 @@ export async function readGenerationRequest(request: Request): Promise<Generatio
     throw new GenerationError(ErrorCode.InvalidRequest, 400);
   }
   const { action, direction, prompt, html, diagnostic, requestId } = body;
+  // 修复请求只带失败类别，避免把运行时异常内容转发给模型。
   if (
     Object.keys(body).some((key) => !REQUEST_FIELDS.has(key)) ||
     (action !== GenerationAction.Create && action !== GenerationAction.Iterate && action !== GenerationAction.Repair) ||
     (direction !== Direction.Single && direction !== Direction.A && direction !== Direction.B) ||
     typeof prompt !== 'string' || !prompt.trim() || prompt.length > MAX_PROMPT_LENGTH ||
     (html !== undefined && typeof html !== 'string') ||
-    (diagnostic !== undefined && (typeof diagnostic !== 'string' || !diagnostic.trim() || diagnostic.length > MAX_DIAGNOSTIC_LENGTH)) ||
+    (diagnostic !== undefined && !isRepairDiagnostic(diagnostic)) ||
     (action === GenerationAction.Iterate && !html?.trim()) ||
     (action === GenerationAction.Repair && diagnostic === undefined) ||
     (action !== GenerationAction.Repair && diagnostic !== undefined) ||

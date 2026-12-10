@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import worker from './index';
-import { Direction, ErrorCode, GenerationAction } from './protocol';
+import { Direction, ErrorCode, GenerationAction, RepairDiagnostic } from './protocol';
 
 const ORIGIN = 'https://atoms-mini.example';
 const TEST_KEY = 'test-worker-secret';
@@ -77,6 +77,9 @@ test('origin, media type, size and allowed fields are validated before paid call
     [request({ ...INPUT, direction: 'both' }), 400, ErrorCode.InvalidRequest],
     [request({ ...INPUT, action: GenerationAction.Iterate }), 400, ErrorCode.InvalidRequest],
     [request({ ...INPUT, action: GenerationAction.Repair }), 400, ErrorCode.InvalidRequest],
+    [request({ ...INPUT, action: GenerationAction.Repair, diagnostic: 'Runtime error details' }), 400, ErrorCode.InvalidRequest],
+    [request({ ...INPUT, action: GenerationAction.Repair, diagnostic: `${RepairDiagnostic.Startup} ` }), 400, ErrorCode.InvalidRequest],
+    [request({ ...INPUT, diagnostic: RepairDiagnostic.Html }), 400, ErrorCode.InvalidRequest],
     [request({ ...INPUT, prompt: 'a'.repeat(4_001) }), 400, ErrorCode.InvalidRequest],
     [request({ ...INPUT, action: GenerationAction.Iterate, html: '中'.repeat(33_000) }), 413, ErrorCode.PayloadTooLarge],
   ] as const;
@@ -87,6 +90,22 @@ test('origin, media type, size and allowed fields are validated before paid call
   }
   assert.equal(limiter.mock.callCount(), 0);
   assert.equal(upstream.mock.callCount(), 0);
+});
+
+test('repair forwards only predefined diagnostic categories to Ark', async (t) => {
+  t.mock.method(console, 'info', () => {});
+  const upstream = t.mock.method(globalThis, 'fetch', async () =>
+    sse(arkData(delta(ARTIFACT)) + arkData(finish('stop')) + arkData('[DONE]')));
+  const html = '<!doctype html><title>待修复</title>';
+  for (const diagnostic of Object.values(RepairDiagnostic)) {
+    const response = await worker.fetch(request({ ...INPUT, action: GenerationAction.Repair, diagnostic, html }), ENV);
+    assert.equal(response.status, 200);
+    assert.equal(readSse(await response.text()).at(-1)?.event, 'done');
+    const options = upstream.mock.calls.at(-1)?.arguments[1];
+    const payload = JSON.parse(options?.body as string);
+    assert.deepEqual(JSON.parse(payload.messages[1].content), { action: GenerationAction.Repair, prompt: INPUT.prompt, html, diagnostic });
+  }
+  assert.equal(upstream.mock.callCount(), 4);
 });
 
 test('rate limit is applied to the Cloudflare connecting IP and fails before contacting Ark', async (t) => {

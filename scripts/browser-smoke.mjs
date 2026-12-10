@@ -58,7 +58,8 @@ function modelOutput(req) {
   if (req.direction !== 'single') heading = '候选 ' + req.direction.toUpperCase();
   const color = turn === 1 ? '#24312e' : '#20453b';
   const preview = fixture.replace('今天，做点小事。', heading).replace('#20453b', color);
-  const html = mode === 'unready' ? preview.replace('window.AtomsData.ready();', '') : preview;
+  const failedStartup = req.action === 'repair' ? '' : "throw new Error('Local startup fixture: ' + data.tasks.at(-1).text);";
+  const html = mode === 'unready' ? preview.replace('window.AtomsData.ready();', failedStartup) : preview;
   return {
     title: heading,
     plan: ['创建任务与完成状态'],
@@ -78,9 +79,15 @@ try {
   await page.addInitScript(() => {
     const put = IDBObjectStore.prototype.put;
     const failed = new Set();
+    let failedComparison = false;
     IDBObjectStore.prototype.put = function(value, ...argumentsAfterValue) {
       const title = value?.versions?.at(-1)?.artifact?.title;
+      const run = value?.runs?.at(-1);
       const request = put.call(this, value, ...argumentsAfterValue);
+      if (!failedComparison && run?.prompt === '两路比较' && run.status === 'comparing') {
+        failedComparison = true;
+        this.transaction.abort();
+      }
       if (typeof title === 'string' && /^保存重试 [AB]$/.test(title) && !failed.has(title)) {
         failed.add(title);
         this.transaction.abort();
@@ -132,6 +139,12 @@ try {
   await click('版本历史');
   await page.getByRole('button', { name: /版本 1/ }).click();
   await sandbox().getByRole('heading', { name: '第一版任务板' }).waitFor();
+  await click('查看代码');
+  assert.match(await page.locator('pre code').textContent(), /第一版任务板/);
+  await click('预览');
+  await sandbox().getByRole('heading', { name: '带优先级任务板' }).waitFor();
+  await click('版本历史');
+  await page.getByRole('button', { name: /版本 1/ }).click();
   await addTask('历史临时数据');
   await click('恢复为新版本');
   await sandbox().getByRole('heading', { name: '第一版任务板' }).waitFor();
@@ -144,8 +157,14 @@ try {
   await click('两路赛马');
   mode = 'both-succeed';
   await send('两路比较', '发送修改');
+  // 第一次候选事务失败时保留正式应用。重新保存已有两路候选，不再调用上游。
+  await page.getByRole('button', { name: '放弃未保存版本' }).waitFor();
+  await sandbox().getByRole('heading', { name: '第一版任务板' }).waitFor();
+  assert.equal(requests.length, 5);
+  await click('重试');
   await sandbox().getByRole('heading', { name: '候选 A' }).waitFor();
   await sandbox(1).getByRole('heading', { name: '候选 B' }).waitFor();
+  assert.equal(requests.length, 5);
   await addTask('A 的试用数据');
   assert.equal(await sandbox(1).getByRole('checkbox', { name: 'A 的试用数据' }).count(), 0);
   await page.getByRole('button', { name: '采用此版本' }).nth(1).click();
@@ -167,13 +186,16 @@ try {
   assert.equal(further[0].prompt, further[1].prompt);
   assert.equal(further[2].prompt, further[3].prompt);
 
-  // 没有完成应用自身的初始化握手时，启动校验应阻止提交，并且只允许修复一次。
+  // 初次异常包含本地任务名称，修复稿缺少就绪握手。最多修复一次且只发送宿主分类。
   mode = 'unready';
   await click('单路生成');
   await send('验证启动握手', '发送修改');
   await page.getByRole('alert').filter({ hasText: '生成内容未通过运行检查' }).waitFor({ timeout: 14000 });
   assert.equal(requests.length, 9);
   assert.deepEqual(requests.slice(-2).map((req) => req.action), ['iterate', 'repair']);
+  const repairRequest = requests.at(-1);
+  assert.equal(repairRequest.diagnostic, 'app_startup_failed');
+  assert.equal(JSON.stringify(repairRequest).includes('保留业务数据'), false);
   await sandbox().getByRole('heading', { name: '候选 B' }).waitFor();
 
   await click('查看代码');
@@ -256,7 +278,7 @@ try {
   assert.equal(await sandbox().getByRole('heading', { name: '候选 B' }).isVisible(), true);
   assert.equal(await page.getByRole('alert').filter({ hasText: '本轮生成已中断' }).count(), 0);
 
-  console.log('Browser smoke passed: input/IME, save, two iterations, restore, compare A+B and partial failure, readiness and single repair, isolated save retries, current project survives stale load, file export, offline replay, 390px layout.');
+  console.log('Browser smoke passed: input/IME, save, two iterations, restore, compare A+B and partial failure, private data stays local during repair, comparison and project save retries, current project survives stale load, file export, offline replay, 390px layout.');
 } catch (error) {
   console.error('Browser smoke error:', {
     url: page.url(),

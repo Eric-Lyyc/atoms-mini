@@ -26,16 +26,34 @@ npm run dev -- --local --ip 127.0.0.1 --port 48214
 
 ## 发布到 Cloudflare Workers
 
+### 首次部署公开示例
+
 ```bash
 npx wrangler login
 npm run deploy
 ```
 
-先部署公开示例。使用 `npx wrangler secret put LLM_API_KEY` 将方舟密钥写入 Cloudflare Secret，再执行 `npx wrangler deploy --var GENERATION_ENABLED:true`。默认模型为豆包 Seed 2.0 Mini（`doubao-seed-2-0-mini-260428`），在 `wrangler.jsonc` 的 `LLM_MODEL` 中配置。上游固定为火山方舟北京端点。
+仓库配置默认关闭真实生成，首次部署即可体验示例。
 
-使用 `/api/health` 确认启停状态和模型。使用 `--var COMPARISON_SEQUENTIAL:true` 可以将赛马切换为顺序请求。停止真实生成时，执行 `npx wrangler deploy --var GENERATION_ENABLED:false`。
+### 启用真实生成或更新生产版本
 
-公开生成按 IP 限流，每分钟最多四次，每次请求有输入、输出与时间上限。一次产品操作最多发起两个候选和一次有诊断的修复。按 IP 限流用于抑制误触与短时高频，账户侧的调用量仍需通过模型平台额度和 Worker 开关管理。
+首次启用前，运行 `npx wrangler secret put LLM_API_KEY` 将方舟密钥写入 Cloudflare Secret。以后每次更新启用真实生成的生产版本时，都应在部署命令中显式传入 `GENERATION_ENABLED:true`。
+
+```bash
+npm run build
+npx wrangler deploy --var GENERATION_ENABLED:true
+```
+
+如需顺序执行赛马请求，部署时同时开启两个变量。
+
+```bash
+npm run build
+npx wrangler deploy --var GENERATION_ENABLED:true --var COMPARISON_SEQUENTIAL:true
+```
+
+默认模型为豆包 Seed 2.0 Mini（`doubao-seed-2-0-mini-260428`），在 `wrangler.jsonc` 的 `LLM_MODEL` 中配置。上游固定为火山方舟北京端点。使用 `/api/health` 确认启停状态、模型和赛马模式。暂停真实生成时，执行 `npx wrangler deploy --var GENERATION_ENABLED:false`。
+
+公开生成按 Cloudflare 接入地点和客户端 IP 分别近似限流，每分钟约四次。每次请求有输入、输出与时间上限。一次产品操作最多发起两个候选和一次有诊断的修复。账户侧的调用量通过模型平台额度和 Worker 开关管理。 [Cloudflare 限流文档](https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/)
 
 ## 验证
 
@@ -61,4 +79,4 @@ npm run test:browser
 
 - 生成源码先通过 HTML 结构、JavaScript 语法及启动检查，然后进入仅授予脚本权限的 iframe。CSP 约束主要资源加载和网络请求，宿主拒绝来自旧实例或其他窗口的存储消息。浏览器对 iframe 自身导航的防护能力因版本而异，宿主在预览实例离开时断开桥接。
 - 正式项目的业务数据通过有限 JSON 消息保存在 IndexedDB。候选和历史预览使用临时数据副本。独立 HTML 导出包含存储适配器和应用代码，业务数据在文件里重新初始化。浏览器无法写入文件存储时，本次打开仍可操作。
-- 模型服务收到需求和迭代所用的应用源码。业务记录留在工作区的浏览器里，方舟凭证仅由 Worker 请求方舟时使用。
+- 模型服务收到需求和迭代所用的应用源码。修复请求另附预定义的失败类别。业务记录留在工作区的浏览器里，方舟凭证仅由 Worker 请求方舟时使用。
