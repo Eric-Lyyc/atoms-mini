@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Studio 待办</title>
+  <style>
+    *{box-sizing:border-box}
+    body{margin:0;background:#f6f5ef;color:#243f39;font-family:system-ui,sans-serif}
+    main{width:min(100% - 36px,700px);margin:28px auto 36px}
+    .hero{background:#20453b;color:#e4f1e2;padding:32px;border-radius:21px}
+    .hero label{font-size:11px;font-weight:700;letter-spacing:.16em;color:#c1ddbf}
+    h1{font-weight:720;line-height:1.02;letter-spacing:-.065em;font-size:clamp(34px,7vw,56px);margin:14px 0 8px}
+    p{margin:0;line-height:1.5}
+    .hero p{font-size:14px;color:#cbded1}
+    .stats{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:16px 0}
+    .stats p{padding:13px 16px;background:#dfebdb;border-radius:12px;font-size:13px}
+    strong{font-size:22px;margin-right:5px}
+    section{background:#fff;border-radius:16px;padding:17px;box-shadow:0 3px 12px #20453b0d}
+    form{display:flex;gap:7px}
+    input[type=text]{width:100%;min-width:0;border:1px solid #b7cbc2;border-radius:8px;padding:9px;font:inherit}
+    button{cursor:pointer;color:inherit;font:inherit;border:0;border-radius:8px;background:#e7f0e7;padding:8px 11px;white-space:nowrap}
+    button:focus-visible,input:focus-visible{outline:2px solid #337961;outline-offset:2px}
+    .add,.filters [aria-pressed=true]{background:#26765d;color:white}
+    .filters{display:flex;flex-wrap:wrap;gap:6px;margin:13px 0 1px;font-size:13px}
+    ul{list-style:none;padding:0;margin:0}
+    li{min-height:48px;padding:8px 0;display:flex;gap:10px;align-items:center;border-bottom:1px solid #e8ede9}
+    li:last-child{border-bottom:0}
+    li label{display:flex;align-items:center;gap:8px;flex:1;min-width:0;overflow-wrap:anywhere}
+    li label.done span{text-decoration:line-through;color:#697a71}
+    li button{font-size:12px}
+    input[type=checkbox]{width:17px;height:17px;accent-color:#26765d;flex:none}
+    #empty,#save{margin-top:10px;font-size:12px;color:#576e61}
+    @media(max-width:420px){main{width:calc(100% - 22px);margin-top:12px}.hero{padding:21px}.stats p{padding:9px}.filters button{padding:6px 8px}}
+  </style>
+</head>
+<body>
+  <main>
+    <header class="hero">
+      <label>STUDIO / PERSONAL PLANNER</label>
+      <h1>今天，做点小事。</h1>
+      <p>把脑海里的计划，放进可以开始的清单。</p>
+    </header>
+    <div class="stats">
+      <p><strong id="total">0</strong> 项任务</p>
+      <p><strong id="done">0</strong> 项完成</p>
+    </div>
+    <section aria-label="任务清单">
+      <form id="add-task">
+        <input id="task-name" type="text" aria-label="新任务" placeholder="写下一个小目标…" maxlength="90" required>
+        <button class="add">添加任务</button>
+      </form>
+      <div class="filters" aria-label="筛选任务">
+        <button data-filter="all" aria-pressed="true">全部</button>
+        <button data-filter="open" aria-pressed="false">进行中</button>
+        <button data-filter="done" aria-pressed="false">已完成</button>
+      </div>
+      <ul id="tasks"></ul>
+      <p id="empty" hidden>此分类还没有任务。</p>
+      <p id="save" role="status"></p>
+    </section>
+  </main>
+  <script>
+    const initial = [
+      { id: 'one', text: '整理本周项目清单', done: false },
+      { id: 'two', text: '发送设计稿给团队', done: true },
+      { id: 'three', text: '记录今天的一点灵感', done: false }
+    ];
+    const list = document.getElementById('tasks');
+    const taskName = document.getElementById('task-name');
+    const saveHint = document.getElementById('save');
+    const controls = document.querySelectorAll('[data-filter]');
+    let tasks = initial;
+    let filter = 'all';
+    function render() {
+      list.replaceChildren();
+      document.getElementById('total').textContent = tasks.length;
+      document.getElementById('done').textContent = tasks.filter(task => task.done).length;
+      const visible = tasks.filter(task => filter === 'all' || task.done === (filter === 'done'));
+      document.getElementById('empty').hidden = visible.length > 0;
+      controls.forEach(button => button.setAttribute('aria-pressed', String(button.dataset.filter === filter)));
+      for (const task of visible) {
+        const row = document.createElement('li');
+        const label = document.createElement('label');
+        const checkbox = document.createElement('input');
+        const text = document.createElement('span');
+        const remove = document.createElement('button');
+        checkbox.type = 'checkbox';
+        checkbox.checked = task.done;
+        checkbox.addEventListener('change', () => change(tasks.map(item => item.id === task.id ? {...item, done: checkbox.checked } : item)));
+        text.textContent = task.text;
+        if (task.done) label.classList.add('done');
+        label.append(checkbox, text);
+        remove.type = 'button';
+        remove.textContent = '删除';
+        remove.setAttribute('aria-label', '删除 ' + task.text);
+        remove.addEventListener('click', () => change(tasks.filter(item => item.id !== task.id)));
+        row.append(label, remove);
+        list.append(row);
+      }
+    }
+    let saving = false;
+    async function change(next) {
+      if (saving) { render(); return; }
+      saving = true;
+      saveHint.textContent = '保存中…';
+      try {
+        await window.AtomsData.save({ tasks: next });
+        tasks = next;
+        saveHint.textContent = '已保存';
+      } catch {
+        saveHint.textContent = '保存失败，请重试。';
+      } finally {
+        saving = false;
+        render();
+      }
+    }
+    document.getElementById('add-task').addEventListener('submit', event => {
+      event.preventDefault();
+      const value = taskName.value.trim();
+      if (!value || saving) return;
+      taskName.value = '';
+      filter = 'all';
+      change([...tasks, {id: Date.now().toString(36), text: value, done: false}]);
+    });
+    controls.forEach(button => button.addEventListener('click', () => { filter = button.dataset.filter; render(); }));
+    window.AtomsData.load().then(data => {
+      if (data && Array.isArray(data.tasks)) tasks = data.tasks;
+      render();
+      window.AtomsData.ready();
+    });
+  </script>
+</body>
+</html>

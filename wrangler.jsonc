@@ -1,0 +1,42 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "atoms-mini",
+  "main": "worker/index.ts",
+  "compatibility_date": "2026-12-10",
+  "preview_urls": false,
+  "assets": {
+    "directory": "./dist",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*"]
+  },
+  "vars": {
+    "WORKSPACE_SYNC_ENABLED": "false",
+    "PUBLISHING_ENABLED": "false",
+    "GENERATION_ENABLED": "false",
+    "GENERATION_MODEL_ROLE": "primary",
+    "COMPARISON_SEQUENTIAL": "false",
+    "LLM_MODEL": "doubao-seed-2-1-lite-260915",
+    "LLM_BACKUP_MODEL": "deepseek-v4-1-flash-economy-261017"
+  },
+  "durable_objects": {
+    "bindings": [
+      { "name": "WORKSPACE_STORE", "class_name": "WorkspaceStore" },
+      { "name": "PUBLISHED_WORKS", "class_name": "PublishedWork" }
+    ]
+  },
+  "exports": {
+    "WorkspaceStore": { "type": "durable-object", "storage": "sqlite" },
+    "PublishedWork": { "type": "durable-object", "storage": "sqlite" }
+  },
+  "ratelimits": [
+    { "name": "PLAN_RATE_LIMIT", "namespace_id": "1005", "simple": { "limit": 3, "period": 60 } },
+    { "name": "WORKSPACE_WRITE_RATE_LIMIT", "namespace_id": "1002", "simple": { "limit": 30, "period": 60 } },
+    { "name": "WORKSPACE_IP_RATE_LIMIT", "namespace_id": "1003", "simple": { "limit": 30, "period": 60 } },
+    { "name": "PUBLISH_WRITE_RATE_LIMIT", "namespace_id": "1004", "simple": { "limit": 4, "period": 60 } },
+    {
+      "name": "GENERATION_RATE_LIMIT",
+      "namespace_id": "1001",
+      "simple": { "limit": 4, "period": 60 }
+    }
+  ]
+}
