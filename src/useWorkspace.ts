@@ -48,7 +48,8 @@ export function useWorkspace() {
   const [cloudStates, setCloudStates] = useState<ReadonlyMap<string, SyncState>>(() => new Map());
   const [cloudReloads, setCloudReloads] = useState<ReadonlyMap<string, number>>(() => new Map());
   const [cloudRestoreFailed, setCloudRestoreFailed] = useState(false);
-  const cloud = useRef<ReturnType<typeof workspaceCloud> | null>(null);
+  const [projectRestoreIssue, setProjectRestoreIssue] = useState<string | null>(null);
+  const cloud = useRef<(ReturnType<typeof workspaceCloud> & { reload: () => void }) | null>(null);
   const [pendingSaves, setPendingSaves] = useState<ReadonlyMap<string, Attempt>>(() => new Map());
   const inFlight = useRef<AbortController | null>(null);
   const deferredSaves = useRef(new Map<string, Attempt>());
@@ -62,6 +63,15 @@ export function useWorkspace() {
   useEffect(() => {
     let alive = true;
     let loadSequence = 0;
+    function showRestored(project: Project) {
+      // 同一次更新提交恢复后的数据和预览代次，重挂载的 iframe 只能收到新快照。
+      apply(project);
+      setCloudReloads((current) => new Map(current).set(project.id, (current.get(project.id) ?? 0) + 1));
+      setProjectRestoreIssue((issue) => issue === project.id ? null : issue);
+      if (projectLocation() === project.id) {
+        setError((failure) => failure === StorageError.Missing ? '' : failure);
+      }
+    }
     async function loadProjects() {
       const id = projectLocation();
       const sequence = ++loadSequence;
@@ -72,14 +82,27 @@ export function useWorkspace() {
         if (!isCurrentLoad()) return;
         setProjects(local);
         if (!id || inFlight.current) return;
-        if (!local.some((project) => project.id === id) && navigator.onLine) {
-          await sync.restore(id);
+        if (!local.some((project) => project.id === id)) {
+          if (!navigator.onLine) {
+            setProjectRestoreIssue(id);
+            return;
+          }
+          try {
+            const restored = await sync.restore(id);
+            if (!isCurrentLoad()) return;
+            if (restored) showRestored(restored);
+            else setProjectRestoreIssue((issue) => issue === id ? null : issue);
+          } catch {
+            if (isCurrentLoad()) setProjectRestoreIssue(id);
+            return;
+          }
         }
         if (!isCurrentLoad()) return;
         await readRecoverableProject(id, deferredSaves.current.get(id)?.runId);
         const current = await listProjects();
         if (isCurrentLoad()) {
           setError((error) => error === StorageError.Missing ? '' : error);
+          setProjectRestoreIssue((issue) => issue === id ? null : issue);
           setProjects(current);
         }
       } catch (failure) {
@@ -90,18 +113,20 @@ export function useWorkspace() {
       state(id, status) {
         if (alive) setCloudStates((current) => new Map(current).set(id, status));
       },
-      restored(id) {
+      restored(project) {
         if (!alive) return;
-        setCloudReloads((current) => new Map(current).set(id, (current.get(id) ?? 0) + 1));
+        loadSequence += 1;
+        showRestored(project);
         void loadProjects();
       },
       restoreFailed(failed) {
         if (alive) setCloudRestoreFailed(failed);
       },
     });
-    cloud.current = sync;
+    cloud.current = { ...sync, reload: () => void loadProjects() };
     function routeChanged() {
       setError('');
+      setProjectRestoreIssue(null);
       setDraft('');
       setProjectId(projectLocation());
       void loadProjects();
@@ -110,6 +135,7 @@ export function useWorkspace() {
       setOnline(navigator.onLine);
       if (navigator.onLine) {
         void loadHealth();
+        void loadProjects();
         sync.refresh();
       }
     }
@@ -348,7 +374,14 @@ export function useWorkspace() {
     cloudState: projectId ? cloudStates.get(projectId) : undefined,
     cloudReload: projectId ? cloudReloads.get(projectId) ?? 0 : 0,
     cloudRestoreFailed,
-    retryCloud: (id?: string) => id ? cloud.current?.retry(id) : cloud.current?.refresh(),
+    projectRestoreFailed: projectId !== null && projectRestoreIssue === projectId,
+    retryCloud(id?: string) {
+      if (id) cloud.current?.retry(id);
+      else {
+        cloud.current?.reload();
+        cloud.current?.refresh();
+      }
+    },
     resolveCloud,
     open: goToProject, openReplay, generate, choose, discardCompare, restore,
     pending: !!pending,

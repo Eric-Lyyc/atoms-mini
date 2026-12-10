@@ -65,7 +65,9 @@ npx wrangler deploy --var GENERATION_ENABLED:true --var GENERATION_MODEL_ROLE:ba
 
 公开生成按 Cloudflare 接入地点和客户端 IP 分别近似限流，每分钟约四次。每次请求有输入、输出与时间上限。一次产品操作最多发起两个候选和一次有诊断的修复。账户侧的调用量通过模型平台额度和 Worker 开关管理。 [Cloudflare 限流文档](https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/)
 
-需要暂停云写入时，保持线上生成开关、当前模型角色和两个 SQLite 绑定，分别将 `WORKSPACE_SYNC_ENABLED` 或 `PUBLISHING_ENABLED` 改为 `false` 后重新部署。读取已有项目备份和公开作品仍可使用。维护者可将单个作品 ID 加入 `PUBLISHED_WORKS_BLOCKED_IDS`，逗号分隔，以暂停对应公开链接的访问。
+需要暂停云写入时，保持线上生成开关、当前模型角色和两个 SQLite 绑定，分别将 `WORKSPACE_SYNC_ENABLED` 或 `PUBLISHING_ENABLED` 改为 `false` 后重新部署。读取已有项目备份和公开作品仍可使用。维护者可运行 `npx wrangler secret put PUBLISHED_WORKS_BLOCKED_IDS` 维护公开作品屏蔽名单。按提示输入用逗号分隔的全部待屏蔽作品 ID。同一次提交会替换已有名单。后续部署继续沿用 Worker Secret，屏蔽作品的读取应保持 404。
+
+回滚代码时使用支持 `atoms-mini` IndexedDB v2 的版本，并保留 SQLite 绑定和公开、私有读取入口。仍打开旧版工作区的标签页需要刷新。v1 客户端无法打开已升级的本地项目数据库。
 
 ## 验证
 

@@ -3,7 +3,7 @@ import type { FormEvent, KeyboardEvent } from 'react';
 import {
   ArrowDownToLine, ArrowUp, ArrowUpRight, Box, Check, Code2, Columns2, Copy, Cloud,
   FlaskConical, Folder, GitCompareArrows, History, LayoutTemplate, ListTodo, Menu,
-  Monitor, PanelTop, Plus, RefreshCw, Smartphone, Sparkles, SplitSquareHorizontal, Square, Terminal, X,
+  Monitor, PanelTop, RefreshCw, Smartphone, Sparkles, SplitSquareHorizontal, Square, Terminal, X,
 } from 'lucide-react';
 import { Stage } from './agent';
 import { errorText, t } from './copy';
@@ -133,7 +133,6 @@ function Sidebar({ state, show, dismiss }: { state: Workspace; show: boolean; di
       <button className={'nav-item' + (!state.projectId ? ' selected' : '')} type="button" onClick={() => { state.open(); dismiss(); }}>
         <PanelTop size={17}/>{t('navHome')}
       </button>
-      <button className="nav-item" type="button" onClick={() => { state.setDraft(''); state.open(); dismiss(); }}><Plus size={18}/>{t('newProject')}</button>
       <div className="nav-heading">{t('projects')} <span>{state.projects.length}</span></div>
       {!state.projects.length && <p className="nav-empty">{t('projectsEmpty')}</p>}
       {state.projects.map((project) => <button
@@ -153,8 +152,9 @@ function Home({ state }: { state: Workspace }) {
       <h1>{t('homeHeading')}</h1>
       <p className="lead">{t('homeLead')}</p>
       {state.error && <div className="error" role="alert">{errorText(state.error)}</div>}
-      {state.online && state.cloudRestoreFailed && <div className="cloud-restore" role="status">
-        <span>{t('cloudRestoreFailed')}</span><button className="button soft" type="button" onClick={() => state.retryCloud()}>{t('cloudRetry')}</button>
+      {(state.projectRestoreFailed || (state.online && state.cloudRestoreFailed)) && <div className="cloud-restore" role="status">
+        <span>{state.projectRestoreFailed ? t('cloudProjectRestoreFailed') : t('cloudRestoreFailed')}</span>
+        <button className="button soft" type="button" disabled={!state.online} onClick={() => state.retryCloud()}>{t('cloudRetry')}</button>
       </div>}
       <Composer state={state} home/>
       {state.online && state.health?.generationEnabled && state.health.model && <p className="active-model">

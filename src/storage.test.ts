@@ -82,15 +82,15 @@ test('remote restore keeps dirty local edits and retains them when resolving as 
   const cloud = await import('./storage');
   const project = await cloud.createProject(ProjectKind.Real, 'Local source');
   const remote = { revision: 8, mutationId: crypto.randomUUID(), project: { ...project, title: 'Remote', data: { visible: true } } };
-  assert.equal(await cloud.applyCloudProject(remote), false);
+  assert.equal(await cloud.applyCloudProject(remote), undefined);
   const duplicate = await cloud.resolveCloudConflict(remote);
   assert.ok(duplicate);
-  assert.notEqual(duplicate, project.id);
-  assert.equal((await cloud.readProject(duplicate)).title, 'Local source');
+  assert.notEqual(duplicate.copyId, project.id);
+  assert.equal((await cloud.readProject(duplicate.copyId)).title, 'Local source');
   assert.equal((await cloud.readProject(project.id)).title, 'Remote');
   assert.equal(await cloud.resolveCloudConflict(remote), undefined);
   assert.equal(await cloud.prepareCloudWrite(project.id), undefined);
-  assert.ok(await cloud.prepareCloudWrite(duplicate));
+  assert.ok(await cloud.prepareCloudWrite(duplicate.copyId));
 });
 
 test('cloud size rejection keeps the complete local project', async () => {
@@ -102,4 +102,35 @@ test('cloud size rejection keeps the complete local project', async () => {
   });
   await assert.rejects(cloud.prepareCloudWrite(project.id), /payload_too_large/);
   assert.equal((await cloud.readProject(project.id)).versions[0].artifact.html.length, 4 * 1024 * 1024);
+});
+
+test('replacing local data with an equal-revision cloud branch invalidates a delayed preview save', async () => {
+  const cloud = await import('./storage');
+  const project = await cloud.createProject(ProjectKind.Real, 'Shared version');
+  const run = await cloud.startRun(project.id, 'create');
+  const published = await cloud.commitVersion(project.id, run.id, artifact, 0, { model: '', elapsedMs: 0, checks: 3 });
+  const versionId = published.currentId!;
+  const local = await cloud.saveBusinessData(project.id, versionId, 0, { branch: 'local' });
+  const delayed = () => cloud.saveBusinessData(project.id, versionId, local.dataRevision, { branch: 'stale iframe' });
+  const remote = { revision: 8, mutationId: crypto.randomUUID(), project: { ...local, data: { branch: 'cloud' } } };
+  assert.ok(await cloud.resolveCloudConflict(remote));
+  await assert.rejects(delayed(), /conflict/);
+  const recovered = await cloud.readProject(project.id);
+  assert.ok(recovered.dataRevision > remote.project.dataRevision);
+  assert.deepEqual(recovered.data, { branch: 'cloud' });
+});
+
+test('automatic cloud replacement invalidates a preview of the previously synced data', async () => {
+  const cloud = await import('./storage');
+  const project = await cloud.createProject(ProjectKind.Real, 'Synced version');
+  const run = await cloud.startRun(project.id, 'create');
+  const saved = await cloud.commitVersion(project.id, run.id, artifact, 0, { model: '', elapsedMs: 0, checks: 3 });
+  const versionId = saved.currentId!;
+  const ack = await cloud.prepareCloudWrite(project.id);
+  assert.ok(ack);
+  assert.equal(await cloud.confirmCloudWrite(project.id, ack), true);
+  const remote = { revision: ack.revision + 1, mutationId: crypto.randomUUID(), project: { ...saved, data: { branch: 'cloud' } } };
+  assert.ok(await cloud.applyCloudProject(remote));
+  await assert.rejects(cloud.saveBusinessData(project.id, versionId, saved.dataRevision, { branch: 'stale iframe' }), /conflict/);
+  assert.deepEqual((await cloud.readProject(project.id)).data, { branch: 'cloud' });
 });

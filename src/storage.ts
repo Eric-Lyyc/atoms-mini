@@ -334,7 +334,13 @@ function confirmedState(snapshot: WorkspaceProject): CloudState {
   };
 }
 
-export function applyCloudProject(snapshot: WorkspaceProject): Promise<boolean> {
+function restoredProject(remote: Project, local?: Project): Project {
+  if (!local) return remote;
+  // 两边可能各自修改过相同版本。恢复后只有读取新修订的预览实例可以保存。
+  return { ...remote, dataRevision: Math.max(remote.dataRevision, local.dataRevision) + 1 };
+}
+
+export function applyCloudProject(snapshot: WorkspaceProject): Promise<Project | undefined> {
   return projectTransaction(async (projects, cloud) => {
     const id = snapshot.project.id;
     const [local, state] = await Promise.all([
@@ -342,14 +348,15 @@ export function applyCloudProject(snapshot: WorkspaceProject): Promise<boolean> 
       requestValue<CloudState | undefined>(cloud.get(id)),
     ]);
     // 已有未确认的本地编辑只走显式冲突处理，普通拉取不会覆盖它。
-    if (local && (!state || state.confirmedRevision !== state.revision || state.revision >= snapshot.revision)) return false;
-    await requestValue(projects.put(snapshot.project));
+    if (local && (!state || state.confirmedRevision !== state.revision || state.revision >= snapshot.revision)) return undefined;
+    const restored = restoredProject(snapshot.project, local);
+    await requestValue(projects.put(restored));
     await requestValue(cloud.put(confirmedState(snapshot)));
-    return true;
+    return restored;
   });
 }
 
-export function resolveCloudConflict(snapshot: WorkspaceProject): Promise<string | undefined> {
+export function resolveCloudConflict(snapshot: WorkspaceProject): Promise<{ copyId: string; project: Project } | undefined> {
   return projectTransaction(async (projects, cloud) => {
     const id = snapshot.project.id;
     const [local, state] = await Promise.all([
@@ -359,10 +366,11 @@ export function resolveCloudConflict(snapshot: WorkspaceProject): Promise<string
     if (!local || (state && state.revision === state.confirmedRevision)) return undefined;
     if (local.runs.at(-1)?.status === RunStatus.Running) throw new Error(StorageError.Busy);
     const copy = { ...local, id: crypto.randomUUID(), updated: Date.now() };
-    await requestValue(projects.put(snapshot.project));
+    const restored = restoredProject(snapshot.project, local);
+    await requestValue(projects.put(restored));
     await requestValue(cloud.put(confirmedState(snapshot)));
     await requestValue(projects.add(copy));
     await requestValue(cloud.add(initialCloudState(copy.id)));
-    return copy.id;
+    return { copyId: copy.id, project: restored };
   });
 }

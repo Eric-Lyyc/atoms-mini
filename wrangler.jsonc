@@ -12,7 +12,6 @@
   "vars": {
     "WORKSPACE_SYNC_ENABLED": "false",
     "PUBLISHING_ENABLED": "false",
-    "PUBLISHED_WORKS_BLOCKED_IDS": "",
     "GENERATION_ENABLED": "false",
     "GENERATION_MODEL_ROLE": "primary",
     "COMPARISON_SEQUENTIAL": "false",

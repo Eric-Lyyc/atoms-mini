@@ -1,7 +1,7 @@
 import type { WorkspaceProject, WorkspaceProjectList, WorkspaceRevision } from './cloudProtocol';
 import {
   applyCloudProject, confirmCloudWrite, listProjectIds, localCloudState, onProjectChange,
-  prepareCloudWrite, resolveCloudConflict, StorageError,
+  prepareCloudWrite, resolveCloudConflict, StorageError, type Project,
 } from './storage';
 
 export enum CloudSyncStatus {
@@ -108,7 +108,7 @@ function sameRevision(expected: WorkspaceRevision, received: WorkspaceRevision):
 
 type WorkspaceCloudOptions = {
   state: (id: string, state: SyncState) => void;
-  restored: (id: string) => void;
+  restored: (project: Project) => void;
   restoreFailed: (failed: boolean) => void;
 };
 
@@ -135,14 +135,12 @@ export function workspaceCloud(options: WorkspaceCloudOptions) {
     schedule();
   }
 
-  async function restore(id: string): Promise<boolean> {
+  async function restore(id: string): Promise<Project | undefined> {
     const snapshot = await remoteProject(id, stop.signal);
-    if (!snapshot) return false;
-    if (await applyCloudProject(snapshot)) {
-      options.state(id, { status: CloudSyncStatus.Synced });
-      return true;
-    }
-    return false;
+    if (!snapshot) return undefined;
+    const project = await applyCloudProject(snapshot);
+    if (project) options.state(id, { status: CloudSyncStatus.Synced });
+    return project;
   }
 
   async function restoreMissing(): Promise<void> {
@@ -154,7 +152,8 @@ export function workspaceCloud(options: WorkspaceCloudOptions) {
       for (const remote of result.projects) {
         const existing = local.has(remote.id) ? await localCloudState(remote.id) : undefined;
         if (local.has(remote.id) && (!existing || existing.revision >= remote.revision)) continue;
-        if (await restore(remote.id) && !stop.signal.aborted) options.restored(remote.id);
+        const restored = await restore(remote.id);
+        if (restored && !stop.signal.aborted) options.restored(restored);
       }
       cursor = result.cursor;
     } while (cursor && !stop.signal.aborted);
@@ -247,11 +246,11 @@ export function workspaceCloud(options: WorkspaceCloudOptions) {
     async resolve(id: string) {
       const snapshot = await remoteProject(id, stop.signal);
       if (!snapshot) throw new CloudRequestError(CloudErrorCode.Conflict);
-      const copy = await resolveCloudConflict(snapshot);
-      if (!copy) return;
-      enqueue(copy);
+      const resolved = await resolveCloudConflict(snapshot);
+      if (!resolved) return;
+      enqueue(resolved.copyId);
       options.state(id, { status: CloudSyncStatus.Synced });
-      options.restored(id);
+      options.restored(resolved.project);
     },
     dispose() {
       stop.abort();

@@ -1,6 +1,5 @@
 const zh = {
   navHome: '首页',
-  newProject: '新建项目',
   projects: '项目',
   projectsEmpty: '项目会出现在这里',
   source: '源码',
@@ -14,6 +13,7 @@ const zh = {
   cloudRetry: '重试同步',
   cloudConflictCopy: '保留本地副本并恢复云端版本',
   cloudRestoreFailed: '暂时无法读取云端项目。本机项目仍可使用。',
+  cloudProjectRestoreFailed: '暂时无法从云端恢复此项目。请检查网络后重试。',
   cloudTooLarge: '项目超过 4 MiB 云备份上限，完整内容仍保存在本机。',
   cloudDisabled: '云端写入已暂停，内容仍保存在本机。',
   cloudRateLimited: '云写入过于频繁，稍后会自动重试。',
