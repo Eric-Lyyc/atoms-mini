@@ -11,6 +11,7 @@ const browser = await chromium.launch({ executablePath: process.env.ATOMS_CHROMI
 const context = await browser.newContext({ viewport: { width: 1280, height: 850 }, acceptDownloads: true });
 const page = await context.newPage();
 const requests = [];
+const homeTitle = '用一句话，造一个应用。';
 page.setDefaultTimeout(6000);
 page.on('pageerror', (error) => console.error('Browser runtime:', error.message));
 let turn = 0;
@@ -22,6 +23,11 @@ function sandbox(which = 0) {
 
 async function click(name) {
   await page.getByRole('button', { name, exact: true }).click();
+}
+
+async function goHome() {
+  await click('Atoms Mini');
+  await page.getByRole('heading', { name: homeTitle, exact: true }).waitFor();
 }
 
 async function send(prompt, action) {
@@ -108,6 +114,7 @@ try {
   assert.equal(requests.length, 0);
   await click('开始生成');
   await sandbox().getByRole('heading', { name: '第一版任务板' }).waitFor();
+  const mainProject = new URL(page.url()).hash;
   await addTask('保留业务数据');
 
   turn = 1;
@@ -188,7 +195,7 @@ try {
   const offline = await browser.newContext({ viewport: { width: 390, height: 844 } });
   const mobile = await offline.newPage();
   await mobile.goto(service);
-  await mobile.getByRole('heading', { name: '用一句话，造一个应用。' }).waitFor();
+  await mobile.getByRole('heading', { name: homeTitle, exact: true }).waitFor();
   await offline.setOffline(true);
   await mobile.getByRole('button', { name: '试用示例' }).click();
   const offlineFrame = mobile.frameLocator('.stage-pane iframe.preview-frame');
@@ -200,11 +207,11 @@ try {
   await offline.close();
   assert.equal(requests.length, 9);
   mode = 'pending-saves';
-  await click('Atoms Mini');
+  await goHome();
   await send('保存重试 A', '开始生成');
   await page.getByRole('button', { name: '放弃未保存版本' }).waitFor();
   const projectA = new URL(page.url()).hash;
-  await click('Atoms Mini');
+  await goHome();
   await send('保存重试 B', '开始生成');
   await page.getByRole('button', { name: '放弃未保存版本' }).waitFor();
   const projectB = new URL(page.url()).hash;
@@ -218,7 +225,38 @@ try {
   await click('放弃未保存版本');
   await page.getByRole('alert').filter({ hasText: '本轮生成已中断' }).waitFor();
   assert.equal(requests.length, 11);
-  console.log('Browser smoke passed: input/IME, save, two iterations, restore, compare A+B and partial failure, readiness and single repair, isolated save retries, file export, offline replay, 390px layout.');
+
+  // 留住 A 的一次真实项目列表快照，等 B 显示后再交回 A 的读取结果。
+  await page.evaluate((lateHash) => {
+    const getAll = IDBObjectStore.prototype.getAll;
+    const oncomplete = Object.getOwnPropertyDescriptor(IDBTransaction.prototype, 'oncomplete');
+    IDBObjectStore.prototype.getAll = function(...args) {
+      const request = getAll.apply(this, args);
+      if (location.hash !== lateHash) return request;
+      IDBObjectStore.prototype.getAll = getAll;
+      Object.defineProperty(this.transaction, 'oncomplete', {
+        set(handler) {
+          oncomplete.set.call(this, function(event) {
+            window.releaseProjectLoad = () => handler.call(this, event);
+          });
+        },
+      });
+      return request;
+    };
+  }, projectA);
+  await page.evaluate((hash) => { location.hash = hash; }, projectA);
+  await page.waitForFunction(() => typeof window.releaseProjectLoad === 'function');
+  await page.evaluate((hash) => { location.hash = hash; }, mainProject);
+  await sandbox().getByRole('heading', { name: '候选 B' }).waitFor();
+  await page.evaluate(async () => {
+    window.releaseProjectLoad();
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  });
+  assert.equal(new URL(page.url()).hash, mainProject);
+  assert.equal(await sandbox().getByRole('heading', { name: '候选 B' }).isVisible(), true);
+  assert.equal(await page.getByRole('alert').filter({ hasText: '本轮生成已中断' }).count(), 0);
+
+  console.log('Browser smoke passed: input/IME, save, two iterations, restore, compare A+B and partial failure, readiness and single repair, isolated save retries, current project survives stale load, file export, offline replay, 390px layout.');
 } catch (error) {
   console.error('Browser smoke error:', {
     url: page.url(),

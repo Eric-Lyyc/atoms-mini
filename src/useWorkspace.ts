@@ -54,19 +54,21 @@ export function useWorkspace() {
 
   useEffect(() => {
     let alive = true;
+    let loadSequence = 0;
     async function loadProjects() {
+      const id = projectLocation();
+      const sequence = ++loadSequence;
+      // 导航事件负责切换项目，迟到的读取或恢复失败只属于发起读取时的页面。
+      const isCurrentLoad = () => alive && sequence === loadSequence && id === projectLocation();
       try {
-        const id = projectLocation();
         if (id && !inFlight.current) {
           await readRecoverableProject(id, deferredSaves.current.get(id)?.runId);
         }
+        if (!isCurrentLoad()) return;
         const current = await listProjects();
-        if (alive) {
-          setProjects(current);
-          setProjectId(id);
-        }
+        if (isCurrentLoad()) setProjects(current);
       } catch (failure) {
-        if (alive) setError(errorCode(failure));
+        if (isCurrentLoad()) setError(errorCode(failure));
       }
     }
     function routeChanged() {
