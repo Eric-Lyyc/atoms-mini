@@ -1,0 +1,17 @@
+node_modules/
+dist/
+.wrangler/
+.dev.vars*
+.env*
+!.env.example
+.DS_Store
+/docs/design-specs/
+/.playwright-cli/
+/output/playwright/
+/.harness-ship/
+/.harness-ship-state.json
+
+# harness-ship local artifacts (managed by harness-ship)
+.harness-ship/
+.harness-ship-state.json*
+.envrc.local

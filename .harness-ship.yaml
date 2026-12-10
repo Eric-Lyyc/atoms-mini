@@ -1,0 +1,13 @@
+language: node
+source_branch: main
+target_branch: main
+delivery_lane: fullstack
+scm_provider: github
+install_command: npm install
+test_runner: local
+test_command: npm test
+lint_command: npm run lint
+typecheck_command: npm run typecheck
+build_command: npm run build
+deploy_kind: none
+integration_test_enabled: false
