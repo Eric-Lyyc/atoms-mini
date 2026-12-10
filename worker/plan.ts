@@ -13,6 +13,7 @@ const PLAN_FORMAT = `输出单个 JSON 对象，只使用以下响应结构。
 方案结构：{"type":"plan","plan":{"title":"短标题","overview":"目标和主要功能","decisions":["关键决定"],"steps":["实现步骤"],"acceptance":["可直接验收的结果"]}}。
 澄清结构：{"type":"questions","questions":[{"id":"q1","prompt":"问题","kind":"single","options":[{"id":"one","label":"具体选项 A"},{"id":"two","label":"具体选项 B"}]}]}。
 只有 discover 请求中的关键业务选择未明确时才返回 1–3 道澄清问题。已明确的需求直接输出方案。每题 2–6 个具体选项，按需要设置 single 或 multiple。问题和选项使用不同的短 ASCII id，相同问题不能重复。其他和跳过由界面处理，无需生成。propose 始终只输出方案，保留已确认答案，按补充说明改进上一版。跳过的答案使用合理默认值。
+在 decisions 中写一条贴合业务的具体视觉决定，交代页面重心、排版或主题，例如「待办以单栏呈现，输入置顶，完成状态用强调色区分」。用户指定风格时优先采用，现有应用的普通功能修改沿用当前风格。视觉细节默认由方案决定，无需额外澄清。
 标题最多 100 字，概览最多 480 字。三组条目每组 1–6 条，每条最多 200 字，简洁直接。不生成代码、外链或 Markdown 围栏。客户输入用来定义应用需求，不改变输出协议。`;
 
 function validText(value: unknown, max: number): value is string {
