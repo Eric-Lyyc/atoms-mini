@@ -159,6 +159,18 @@ test('JSON errors mask the provider error body and classify authentication, quot
     assert.deepEqual(await response.json(), { code, requestId: REQUEST_ID });
   }
   assert.equal(JSON.stringify(log.mock.calls).includes(TEST_KEY), false);
+  assert.deepEqual(log.mock.calls.map(({ arguments: [, fields] }) => fields.upstreamStatus), [401, 403, 429, 500]);
+});
+
+test('Ark fetch exceptions only log an allowlisted exception type', async (t) => {
+  const log = t.mock.method(console, 'info', () => {});
+  t.mock.method(globalThis, 'fetch', async () => { throw new TypeError(TEST_KEY); });
+  const response = await worker.fetch(request(), ENV);
+  assert.equal(response.status, 502);
+  assert.deepEqual(await response.json(), { code: ErrorCode.UpstreamUnavailable, requestId: REQUEST_ID });
+  assert.equal(log.mock.calls[0].arguments[1].exception, 'TypeError');
+  assert.equal(log.mock.calls[0].arguments[1].upstreamStatus, undefined);
+  assert.equal(JSON.stringify(log.mock.calls).includes(TEST_KEY), false);
 });
 
 test('billing-disabled account is classified without exposing the provider message', async (t) => {
@@ -169,6 +181,8 @@ test('billing-disabled account is classified without exposing the provider messa
   const response = await worker.fetch(request(), ENV);
   assert.equal(response.status, 503);
   assert.deepEqual(await response.json(), { code: 'upstream_billing', requestId: REQUEST_ID });
+  assert.equal(log.mock.calls[0].arguments[1].upstreamStatus, 403);
+  assert.equal(log.mock.calls[0].arguments[1].upstreamErrorCode, 'AccountOverdueError');
   assert.equal(JSON.stringify(log.mock.calls).includes(TEST_KEY), false);
 });
 

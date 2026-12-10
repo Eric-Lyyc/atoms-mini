@@ -7,6 +7,7 @@ const MAX_STREAM_BYTES = 8 * 1024 * 1024;
 const MAX_EVENT_LENGTH = 160 * 1024;
 const MAX_OUTPUT_BYTES = 120 * 1024;
 const encoder = new TextEncoder();
+const ACCOUNT_OVERDUE = 'AccountOverdueError';
 
 const enum FinishReason {
   Stop = 'stop',
@@ -108,7 +109,7 @@ async function isBillingError(upstream: Response): Promise<boolean> {
       text += decoder.decode(chunk.value, { stream: true });
     }
     const result: unknown = JSON.parse(text + decoder.decode());
-    return isRecord(result) && isRecord(result.error) && result.error.code === 'AccountOverdueError';
+    return isRecord(result) && isRecord(result.error) && result.error.code === ACCOUNT_OVERDUE;
   } catch {
     return false;
   } finally {
@@ -246,6 +247,8 @@ function streamArk(
 export async function generate(request: Request, input: GenerationRequest, model: string, key: string): Promise<Response> {
   const startedAt = Date.now();
   const lifetime = connectLifetime(request.signal);
+  let upstreamStatus: number | undefined;
+  let upstreamErrorCode: typeof ACCOUNT_OVERDUE | undefined;
   try {
     lifetime.signal.throwIfAborted();
     const upstream = await fetch(ARK_URL, {
@@ -259,8 +262,12 @@ export async function generate(request: Request, input: GenerationRequest, model
       signal: lifetime.signal,
       redirect: 'error',
     });
+    upstreamStatus = upstream.status;
     if (!upstream.ok || !upstream.body || mediaType(upstream.headers) !== 'text/event-stream') {
-      if (await isBillingError(upstream)) throw new GenerationError(ErrorCode.UpstreamBilling, 503);
+      if (await isBillingError(upstream)) {
+        upstreamErrorCode = ACCOUNT_OVERDUE;
+        throw new GenerationError(ErrorCode.UpstreamBilling, 503);
+      }
       // 其余错误正文可能含供应商返回的敏感信息，直接丢弃。
       void upstream.body?.cancel().catch(() => {});
       throw upstream.ok ? new GenerationError(ErrorCode.StreamInterrupted, 502) : arkError(upstream.status);
@@ -269,7 +276,12 @@ export async function generate(request: Request, input: GenerationRequest, model
   } catch (error) {
     lifetime.release();
     const failure = asGenerationError(lifetime.signal.aborted ? lifetime.signal.reason : error, ErrorCode.UpstreamUnavailable);
-    console.info('generation', { status: failure.code, elapsedMs: Date.now() - startedAt });
+    // 区分有上游 HTTP 响应和请求未连通。只记录固定分类，不保存错误原文。
+    let exception: 'TypeError' | 'Error' | undefined;
+    if (upstreamStatus === undefined && !lifetime.signal.aborted && error instanceof Error) {
+      exception = error instanceof TypeError ? 'TypeError' : 'Error';
+    }
+    console.info('generation', { status: failure.code, elapsedMs: Date.now() - startedAt, upstreamStatus, upstreamErrorCode, exception });
     throw new GenerationError(failure.code, failure.status, input.requestId);
   }
 }

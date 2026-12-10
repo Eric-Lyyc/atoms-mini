@@ -12,7 +12,12 @@ import { Direction, ProjectKind, RunStatus } from './types';
 import type { Result } from './types';
 import { t } from './copy';
 
-export type Health = { ok: true; generationEnabled: boolean; model?: string; comparisonSequential?: boolean };
+export type Health = {
+  ok: true;
+  generationEnabled: boolean;
+  model?: string;
+  comparisonSequential?: boolean;
+};
 type Attempt = { projectId: string; runId: string; result: Result; restoredFrom?: string };
 type Activity = { id: string; start: number; stages: Partial<Record<Direction, Stage>> };
 
@@ -37,10 +42,11 @@ export function useWorkspace() {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [activity, setActivity] = useState<Activity | null>(null);
-  const [pending, setPending] = useState<Attempt | null>(null);
+  const [pendingSaves, setPendingSaves] = useState<ReadonlyMap<string, Attempt>>(() => new Map());
   const inFlight = useRef<AbortController | null>(null);
-  const deferredSave = useRef<Attempt | null>(null);
+  const deferredSaves = useRef(new Map<string, Attempt>());
   const project = projects.find((item) => item.id === projectId);
+  const pending = projectId ? pendingSaves.get(projectId) : undefined;
 
   function apply(project: Project) {
     setProjects((current) => [project, ...current.filter((item) => item.id !== project.id)].sort((a, b) => b.updated - a.updated));
@@ -52,8 +58,7 @@ export function useWorkspace() {
       try {
         const id = projectLocation();
         if (id && !inFlight.current) {
-          const ownAttempt = deferredSave.current;
-          await readRecoverableProject(id, ownAttempt?.projectId === id ? ownAttempt.runId : undefined);
+          await readRecoverableProject(id, deferredSaves.current.get(id)?.runId);
         }
         const current = await listProjects();
         if (alive) {
@@ -139,9 +144,11 @@ export function useWorkspace() {
     }
   }
 
-  function makePending(value: Attempt | null) {
-    deferredSave.current = value;
-    setPending(value);
+  function makePending(targetId: string, value?: Attempt) {
+    // 保存失败后，另一个项目的重试或放弃只影响自己的记录。
+    if (value) deferredSaves.current.set(targetId, value);
+    else if (!deferredSaves.current.delete(targetId)) return;
+    setPendingSaves(new Map(deferredSaves.current));
   }
 
   async function persist(attempt: Attempt, signal: AbortSignal) {
@@ -153,12 +160,12 @@ export function useWorkspace() {
       apply(await commitVersion(latest.id, attempt.runId, attempt.result.artifact, latest.dataRevision, attempt.result.metrics, attempt.restoredFrom));
     } catch (failure) {
       if (errorCode(failure) === 'save_failed' || errorCode(failure) === 'conflict') {
-        makePending(attempt);
+        makePending(attempt.projectId, attempt);
       }
       throw failure;
     }
-    makePending(null);
-    setDraft('');
+    makePending(attempt.projectId);
+    if (projectLocation() === attempt.projectId) setDraft('');
   }
 
   async function withRun(target: Project, prompt: string, signal: AbortSignal, runWork: (run: Run) => Promise<void>) {
@@ -167,7 +174,7 @@ export function useWorkspace() {
       apply(await readProject(target.id));
       await runWork(run);
     } catch (failure) {
-      if (deferredSave.current?.runId !== run.id) {
+      if (deferredSaves.current.get(target.id)?.runId !== run.id) {
         await finishRun(target.id, run.id, signal.aborted ? RunStatus.Interrupted : RunStatus.Failed, errorCode(failure))
           .then(apply).catch(() => undefined);
       }
@@ -177,7 +184,7 @@ export function useWorkspace() {
 
   async function generate(race: boolean) {
     const prompt = draft.trim();
-    if (!prompt || !health?.generationEnabled || !online || (pending && pending.projectId === project?.id) || project?.kind === ProjectKind.Replay) return;
+    if (!prompt || !health?.generationEnabled || !online || pending || project?.kind === ProjectKind.Replay) return;
     await exclusive(async (signal) => {
       const target = await openTarget(ProjectKind.Real, project);
       const execute = () => withRun(target, prompt, signal, async (run) => {
@@ -236,8 +243,8 @@ export function useWorkspace() {
     if (!project || !run || run.status !== RunStatus.Comparing) return;
     await exclusive(async () => {
       apply(await finishRun(project.id, run.id, RunStatus.Interrupted));
-      makePending(null);
-      setDraft(run.prompt);
+      makePending(project.id);
+      if (projectLocation() === project.id) setDraft(run.prompt);
     }, project.id);
   }
 
@@ -254,7 +261,7 @@ export function useWorkspace() {
       try {
         await resumePendingRun(pending.projectId, pending.runId);
       } catch (failure) {
-        if (errorCode(failure) === StorageError.Conflict) makePending(null);
+        if (errorCode(failure) === StorageError.Conflict) makePending(pending.projectId);
         throw failure;
       }
       await persist(pending, signal);
@@ -265,7 +272,7 @@ export function useWorkspace() {
     if (!pending) return;
     await exclusive(async () => {
       apply(await finishRun(pending.projectId, pending.runId, RunStatus.Interrupted));
-      makePending(null);
+      makePending(pending.projectId);
     }, pending.projectId);
   }
 
@@ -283,7 +290,7 @@ export function useWorkspace() {
   return {
     project, projects, projectId, health, online, busy, activity, error, draft, setDraft, save,
     open: goToProject, openReplay, generate, choose, discardCompare, restore,
-    pending: pending?.projectId === project?.id && !!pending,
+    pending: !!pending,
     retrySave, discardSave,
     stop: () => inFlight.current?.abort(),
   };

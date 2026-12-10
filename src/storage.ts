@@ -94,7 +94,8 @@ async function modify<T>(id: string, change: (project: Project) => T): Promise<T
         project.updated = Date.now();
         store.put(project);
       } catch (error) {
-        failure = error;
+        // IndexedDB 同步错误和事务中止均走同一保存失败入口。
+        failure = error instanceof DOMException ? undefined : error;
         transaction.abort();
       }
     };

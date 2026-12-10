@@ -19,7 +19,7 @@ const zh = {
   disabled: '真实生成暂不可用',
   checking: '正在检查生成服务',
   offline: '当前离线',
-  liveHint: '由豆包生成交互网页',
+  modelLabel: '当前模型',
   replay: '示例回放',
   replayButton: '试用示例',
   replayHint: '预生成待办 · 可操作、可保存',
@@ -114,6 +114,33 @@ export function t(key: keyof typeof zh): string {
   return zh[key];
 }
 
+const errorMessages = {
+  generation_disabled: t('generation_disabled'),
+  invalid_origin: t('invalid_origin'),
+  invalid_content_type: t('invalid_content_type'),
+  payload_too_large: t('payload_too_large'),
+  invalid_request: t('invalid_request'),
+  rate_limited: t('rate_limited'),
+  service_unavailable: t('service_unavailable'),
+  upstream_auth: t('upstream_auth'),
+  upstream_billing: t('upstream_billing'),
+  upstream_rate_limited: t('upstream_rate_limited'),
+  upstream_unavailable: t('upstream_unavailable'),
+  upstream_rejected: t('upstream_rejected'),
+  generation_timeout: t('generation_timeout'),
+  stream_interrupted: t('stream_interrupted'),
+  output_truncated: t('output_truncated'),
+  output_blocked: t('output_blocked'),
+  invalid_output: t('invalid_output'),
+  output_too_large: t('output_too_large'),
+  interrupted: t('interrupted'),
+  conflict: t('conflict'),
+  busy: t('busy'),
+  missing: t('missing'),
+  save_failed: t('save_failed'),
+  copy_failed: t('copy_failed'),
+};
+
 export function errorText(code: string): string {
-  return Object.hasOwn(zh, code) ? zh[code as keyof typeof zh] : t('invalid_output');
+  return Object.hasOwn(errorMessages, code) ? errorMessages[code as keyof typeof errorMessages] : t('invalid_output');
 }

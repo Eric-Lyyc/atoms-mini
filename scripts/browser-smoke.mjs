@@ -48,6 +48,7 @@ async function addTask(name, which = 0) {
 
 function modelOutput(req) {
   let heading = ['第一版任务板', '深色任务板', '带优先级任务板', '恢复后任务板'][turn];
+  if (mode === 'pending-saves') heading = req.prompt;
   if (req.direction !== 'single') heading = '候选 ' + req.direction.toUpperCase();
   const color = turn === 1 ? '#24312e' : '#20453b';
   const preview = fixture.replace('今天，做点小事。', heading).replace('#20453b', color);
@@ -67,6 +68,20 @@ function event(name, payload) {
 
 try {
   await mkdir(screenshotDir, { recursive: true });
+  // 两个独立项目的第一次版本提交分别失败，重试应使用已收到的响应而不再发起生成。
+  await page.addInitScript(() => {
+    const put = IDBObjectStore.prototype.put;
+    const failed = new Set();
+    IDBObjectStore.prototype.put = function(value, ...argumentsAfterValue) {
+      const title = value?.versions?.at(-1)?.artifact?.title;
+      const request = put.call(this, value, ...argumentsAfterValue);
+      if (typeof title === 'string' && /^保存重试 [AB]$/.test(title) && !failed.has(title)) {
+        failed.add(title);
+        this.transaction.abort();
+      }
+      return request;
+    };
+  });
   // 仅拦截测试浏览器的请求。此脚本不会向生产模型发付费调用。
   await page.route('**/api/health', (route) => route.fulfill({ json: { ok: true, generationEnabled: true, model: 'browser-fixture' } }));
   await page.route('**/api/generate', async (route) => {
@@ -86,6 +101,7 @@ try {
 
   await page.goto(service);
   await page.getByText('真实生成', {exact: true}).first().waitFor();
+  await page.getByText('当前模型 · browser-fixture', { exact: true }).waitFor();
   const field = page.getByRole('textbox', { name: '描述你想做的应用' });
   await field.fill('创建我的任务板');
   await field.dispatchEvent('keydown', { key: 'Enter', isComposing: true });
@@ -183,7 +199,26 @@ try {
   assert.equal(await mobile.evaluate(() => document.documentElement.scrollWidth), 390);
   await offline.close();
   assert.equal(requests.length, 9);
-  console.log('Browser smoke passed: input/IME, save, two iterations, restore, compare A+B and partial failure, readiness and single repair, file export, offline replay, 390px layout.');
+  mode = 'pending-saves';
+  await click('Atoms Mini');
+  await send('保存重试 A', '开始生成');
+  await page.getByRole('button', { name: '放弃未保存版本' }).waitFor();
+  const projectA = new URL(page.url()).hash;
+  await click('Atoms Mini');
+  await send('保存重试 B', '开始生成');
+  await page.getByRole('button', { name: '放弃未保存版本' }).waitFor();
+  const projectB = new URL(page.url()).hash;
+  assert.notEqual(projectA, projectB);
+  await page.evaluate((hash) => { location.hash = hash; }, projectA);
+  await page.waitForURL((url) => url.hash === projectA);
+  await click('重试');
+  await sandbox().getByRole('heading', { name: '保存重试 A' }).waitFor();
+  await page.evaluate((hash) => { location.hash = hash; }, projectB);
+  await page.waitForURL((url) => url.hash === projectB);
+  await click('放弃未保存版本');
+  await page.getByRole('alert').filter({ hasText: '本轮生成已中断' }).waitFor();
+  assert.equal(requests.length, 11);
+  console.log('Browser smoke passed: input/IME, save, two iterations, restore, compare A+B and partial failure, readiness and single repair, isolated save retries, file export, offline replay, 390px layout.');
 } catch (error) {
   console.error('Browser smoke error:', {
     url: page.url(),

@@ -2,6 +2,8 @@
 
 Atoms Mini 把自然语言需求变成可直接试用的网页应用。它提供对话、运行预览、代码下载、两路比较和版本恢复，项目与应用数据保存在当前浏览器。
 
+打开 [Atoms Mini 在线工作区](https://atoms-mini.ljx94nb.workers.dev/)，点击「试用示例」即可操作。真实生成的可用状态和当前模型以页面显示为准。
+
 ## 体验路径
 
 1. 在首页选择一条需求或输入自己的想法，点击「开始生成」。真实生成使用火山方舟的豆包模型。
@@ -17,21 +19,21 @@ Atoms Mini 把自然语言需求变成可直接试用的网页应用。它提供
 ```bash
 npm ci
 npm run build
-npm run dev -- --ip 127.0.0.1 --port 48214
+npm run dev -- --local --ip 127.0.0.1 --port 48214
 ```
 
-打开浏览器访问 `http://127.0.0.1:48214`。默认配置可直接运行示例。要启用本地真实生成，将 `.dev.vars.example` 复制为 `.dev.vars` 并填入自己的密钥，启用 `GENERATION_ENABLED`。重启 Worker 后访问 `/api/health` 检查状态。
+打开浏览器访问 `http://127.0.0.1:48214`。默认配置可直接运行示例。要在本地用豆包真实生成，将 `.dev.vars.example` 复制为 `.dev.vars` 并填入自己的密钥，启用 `GENERATION_ENABLED`。重启 Worker 后访问 `/api/health` 检查状态。
 
 ## 发布到 Cloudflare Workers
 
 ```bash
 npx wrangler login
 npm run deploy
-npx wrangler secret put LLM_API_KEY
-npx wrangler deploy --var GENERATION_ENABLED:true
 ```
 
-先部署公开例子，通过 Cloudflare Secret 写入模型 Key，再启用真实生成。使用 `/api/health` 确认启停状态。默认模型实例登记在 `wrangler.jsonc`，如需改用账号下可用的模型，同步更新 `LLM_MODEL`。上游固定为火山方舟北京 Chat Completions 地址。使用 `--var COMPARISON_SEQUENTIAL:true` 可以将赛马切换为顺序请求。停止真实生成时，执行 `npx wrangler deploy --var GENERATION_ENABLED:false`。
+先部署公开示例。使用 `npx wrangler secret put LLM_API_KEY` 将方舟密钥写入 Cloudflare Secret，再执行 `npx wrangler deploy --var GENERATION_ENABLED:true`。模型实例在 `wrangler.jsonc` 的 `LLM_MODEL` 中配置，上游固定为火山方舟北京端点。
+
+使用 `/api/health` 确认启停状态和模型。使用 `--var COMPARISON_SEQUENTIAL:true` 可以将赛马切换为顺序请求。停止真实生成时，执行 `npx wrangler deploy --var GENERATION_ENABLED:false`。
 
 公开生成按 IP 限流，每分钟最多四次，每次请求有输入、输出与时间上限。一次产品操作最多发起两个候选和一次有诊断的修复。按 IP 限流用于抑制误触与短时高频，账户侧的调用量仍需通过模型平台额度和 Worker 开关管理。
 
@@ -45,7 +47,7 @@ npx playwright install chromium
 npm run test:browser
 ```
 
-浏览器回归脚本默认连接 `127.0.0.1:48214`，可通过 `ATOMS_TEST_URL` 复用其他环境。脚本拦截生成 API，覆盖两轮修改、恢复、两个候选隔离、一路失败、HTML 文件直接打开、离线回放和 390px 响应式。该脚本验证界面和交互状态。Worker 单测使用模拟的上游响应，生产模型需要使用公开工作区独立实测。
+浏览器回归脚本默认连接 `127.0.0.1:48214`，可通过 `ATOMS_TEST_URL` 复用其他环境。脚本拦截生成 API，覆盖两轮修改、恢复、两个候选隔离、一路失败、两个项目独立恢复待保存版本、HTML 文件直接打开、离线回放和 390px 响应式。该脚本验证界面和交互状态。Worker 单测使用模拟的上游响应，生产模型需要使用公开工作区独立实测。
 
 人工快速走查可从以下路径开始。
 
@@ -59,4 +61,4 @@ npm run test:browser
 
 - 生成源码先通过 HTML 结构、JavaScript 语法及启动检查，然后进入仅授予脚本权限的 iframe。CSP 约束主要资源加载和网络请求，宿主拒绝来自旧实例或其他窗口的存储消息。浏览器对 iframe 自身导航的防护能力因版本而异，宿主在预览实例离开时断开桥接。
 - 正式项目的业务数据通过有限 JSON 消息保存在 IndexedDB。候选和历史预览使用临时数据副本。独立 HTML 导出包含存储适配器和应用代码，业务数据在文件里重新初始化。浏览器无法写入文件存储时，本次打开仍可操作。
-- 模型服务收到需求和迭代所用的应用源码。业务记录留在工作区的浏览器里，模型凭证仅由 Worker 请求上游时使用。
+- 模型服务收到需求和迭代所用的应用源码。业务记录留在工作区的浏览器里，方舟凭证仅由 Worker 请求方舟时使用。

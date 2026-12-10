@@ -90,6 +90,7 @@ h1, h2, p { margin: 0; }
 .button.soft { background: #f2effe; color: #4937c5; border-color: #e9e4fc; }
 .button.soft:hover:not(:disabled) { background: #eae4fc; }
 .button.stop { color: #922c46; border-color: #efdce2; background: #fff8fa; }
+.active-model { margin-top: 10px; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
 .prompts { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 14px; justify-content: center; }
 .chip { display: inline-flex; align-items: center; gap: 6px; color: #515471; padding: 7px 11px; min-height: 34px; border-radius: 100px; border: 1px solid #dfdff0; background: #fbfaff; font-size: 12px; }
 .chip:hover { background: #ece9fc; color: var(--accent-strong); }

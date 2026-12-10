@@ -132,6 +132,9 @@ function Home({ state }: { state: Workspace }) {
       <p className="lead">{t('homeLead')}</p>
       {state.error && <div className="error" role="alert">{errorText(state.error)}</div>}
       <Composer state={state} home/>
+      {state.online && state.health?.generationEnabled && state.health.model && <p className="active-model">
+        {t('modelLabel')} · {state.health.model}
+      </p>}
       <div className="replay-tile">
         <span className="sample-symbol"><FlaskConical size={20}/></span>
         <div><h2>{t('replay')}</h2><p>{t('replayHint')}</p></div>
