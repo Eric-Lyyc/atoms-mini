@@ -6,7 +6,7 @@ Atoms Mini 把自然语言需求变成可直接试用的网页应用。它提供
 
 ## 体验路径
 
-1. 在首页选择一条需求或输入自己的想法，点击「开始生成」。真实生成使用火山方舟的豆包模型。
+1. 在首页选择一条需求或输入自己的想法，点击「开始生成」。真实生成使用当前配置的火山方舟模型。
 2. 在右侧试用应用。提交第二条需求继续修改，也可以在「版本历史」试用旧产物或将其恢复为新版本。
 3. 选择「两路赛马」，用同一需求比较两个生成方向。两个候选可独立操作，采用后加载正式项目的数据。
 4. 点击「查看代码」或「下载 HTML」。下载的文件可以直接打开，并通过文件所在浏览器支持的存储保存本地数据。
@@ -22,7 +22,7 @@ npm run build
 npm run dev -- --local --ip 127.0.0.1 --port 48214
 ```
 
-打开浏览器访问 `http://127.0.0.1:48214`。默认配置可直接运行示例。要在本地用豆包真实生成，将 `.dev.vars.example` 复制为 `.dev.vars` 并填入自己的密钥，启用 `GENERATION_ENABLED`。重启 Worker 后访问 `/api/health` 检查状态。
+打开浏览器访问 `http://127.0.0.1:48214`。默认配置可直接运行示例。要在本地使用方舟真实生成，将 `.dev.vars.example` 复制为 `.dev.vars` 并填入自己的密钥，启用 `GENERATION_ENABLED`。重启 Worker 后访问 `/api/health` 检查状态。
 
 ## 发布到 Cloudflare Workers
 
@@ -37,21 +37,21 @@ npm run deploy
 
 ### 启用真实生成或更新生产版本
 
-首次启用前，运行 `npx wrangler secret put LLM_API_KEY` 将方舟密钥写入 Cloudflare Secret。以后每次更新启用真实生成的生产版本时，都应在部署命令中显式传入 `GENERATION_ENABLED:true`。
+首次启用前，运行 `npx wrangler secret put LLM_API_KEY` 将方舟密钥写入 Cloudflare Secret。后续更新生产版本时显式指定生成开关和当前模型角色。
 
 ```bash
 npm run build
-npx wrangler deploy --var GENERATION_ENABLED:true
+npx wrangler deploy --var GENERATION_ENABLED:true --var GENERATION_MODEL_ROLE:primary
 ```
 
-如需顺序执行赛马请求，部署时同时开启两个变量。
+主模型为豆包 Seed 2.1 Lite（`doubao-seed-2-1-lite-260915`），备用模型为 DeepSeek V4.1 Flash Economy（`deepseek-v4-1-flash-economy-261017`）。二者共用同一个方舟账号、密钥与北京端点，对应 `wrangler.jsonc` 的 `LLM_MODEL` 和 `LLM_BACKUP_MODEL`。在方舟账号开通备用模型后，可显式切换。
 
 ```bash
 npm run build
-npx wrangler deploy --var GENERATION_ENABLED:true --var COMPARISON_SEQUENTIAL:true
+npx wrangler deploy --var GENERATION_ENABLED:true --var GENERATION_MODEL_ROLE:backup
 ```
 
-默认模型为豆包 Seed 2.0 Mini（`doubao-seed-2-0-mini-260428`），在 `wrangler.jsonc` 的 `LLM_MODEL` 中配置。上游固定为火山方舟北京端点。使用 `/api/health` 确认启停状态、模型和赛马模式。暂停真实生成时，执行 `npx wrangler deploy --var GENERATION_ENABLED:false`。
+恢复主模型时，重新执行主模型部署命令。每次生成只调用部署时选定的模型。使用 `/api/health` 核对生成启停、模型名和赛马模式。如果需要顺序执行赛马，在所选模型的部署命令中追加 `--var COMPARISON_SEQUENTIAL:true`，保留 `GENERATION_ENABLED:true`。方舟账号总额度耗尽时，可以用 `npx wrangler deploy --var GENERATION_ENABLED:false` 暂停真实生成，继续体验示例回放。
 
 公开生成按 Cloudflare 接入地点和客户端 IP 分别近似限流，每分钟约四次。每次请求有输入、输出与时间上限。一次产品操作最多发起两个候选和一次有诊断的修复。账户侧的调用量通过模型平台额度和 Worker 开关管理。 [Cloudflare 限流文档](https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/)
 

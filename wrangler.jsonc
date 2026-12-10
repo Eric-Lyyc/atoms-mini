@@ -11,8 +11,10 @@
   },
   "vars": {
     "GENERATION_ENABLED": "false",
+    "GENERATION_MODEL_ROLE": "primary",
     "COMPARISON_SEQUENTIAL": "false",
-    "LLM_MODEL": "doubao-seed-2-0-mini-260428"
+    "LLM_MODEL": "doubao-seed-2-1-lite-260915",
+    "LLM_BACKUP_MODEL": "deepseek-v4-1-flash-economy-261017"
   },
   "ratelimits": [
     {

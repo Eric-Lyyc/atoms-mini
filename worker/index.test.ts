@@ -55,13 +55,47 @@ test('health and disabled requests avoid the provider and report the comparison 
   assert.deepEqual(await health.json(), {
     ok: true,
     generationEnabled: false,
-    model: 'doubao-seed-2-0-mini-260428',
+    model: 'doubao-seed-2-1-lite-260915',
     comparisonSequential: true,
   });
   const response = await worker.fetch(request(), { ...ENV, GENERATION_ENABLED: 'false' });
   assert.equal(response.status, 503);
   assert.deepEqual(await response.json(), { code: ErrorCode.GenerationDisabled });
   assert.equal(upstream.mock.callCount(), 0);
+});
+
+test('the selected Ark backup reports completion usage and never retries with another model', async (t) => {
+  const backup = 'deepseek-v4-1-flash-economy-261017';
+  const finishWithUsage = { ...finish('stop'), usage: { prompt_tokens: 21, completion_tokens: 34 } };
+  let limited = false;
+  const upstream = t.mock.method(globalThis, 'fetch', async (_url: unknown, _init?: RequestInit) =>
+    limited ? new Response(null, { status: 429 }) : sse(arkData(delta(ARTIFACT)) + arkData(finishWithUsage) + arkData('[DONE]')));
+  t.mock.method(console, 'info', () => {});
+  const env = { ...ENV, GENERATION_MODEL_ROLE: 'backup' };
+  const health = await worker.fetch(new Request(ORIGIN + '/api/health'), env);
+  assert.equal((await health.json()).model, backup);
+  const invalid = await worker.fetch(request(), { ...env, GENERATION_MODEL_ROLE: 'unknown' });
+  assert.equal(invalid.status, 503);
+  assert.equal(upstream.mock.callCount(), 0);
+
+  const response = await worker.fetch(request(), env);
+  assert.equal(response.status, 200);
+  assert.equal(upstream.mock.callCount(), 1);
+  const result = readSse(await response.text()).at(-1);
+  assert.equal(result?.event, 'done');
+  assert.equal(result?.data.model, backup);
+  assert.deepEqual(result?.data.usage, { input: 21, output: 34 });
+  const [url, options] = upstream.mock.calls[0].arguments;
+  assert.equal(url, 'https://ark.cn-beijing.volces.com/api/v3/chat/completions');
+  assert.equal(new Headers(options?.headers).get('Authorization'), 'Bearer ' + TEST_KEY);
+  assert.equal(JSON.parse(options?.body as string).model, backup);
+
+  limited = true;
+  const failure = await worker.fetch(request(), env);
+  assert.equal(failure.status, 429);
+  assert.deepEqual(await failure.json(), { code: ErrorCode.UpstreamRateLimited, requestId: REQUEST_ID });
+  assert.equal(upstream.mock.callCount(), 2);
+  assert.equal(JSON.parse(upstream.mock.calls[1].arguments[1]?.body as string).model, backup);
 });
 
 test('origin, media type, size and allowed fields are validated before paid calls', async (t) => {

@@ -1,2 +1,5 @@
 GENERATION_ENABLED=false
+GENERATION_MODEL_ROLE=primary
+LLM_MODEL=doubao-seed-2-1-lite-260915
+LLM_BACKUP_MODEL=deepseek-v4-1-flash-economy-261017
 LLM_API_KEY=
