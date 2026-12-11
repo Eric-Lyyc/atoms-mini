@@ -1,12 +1,43 @@
-import { useId, useRef, useState } from 'react';
+import { createContext, useContext, useEffect, useEffectEvent, useId, useRef, useState } from 'react';
+import { A2uiSurface, createComponentImplementation, useA2uiSurface, type ReactCatalogComponent } from '@a2ui/react';
+import { Catalog, DynamicValueSchema, MessageProcessor, type ActionListener, type SurfaceModel } from '@a2ui/web_core/v1_0';
 import { ArrowRight, Check, ClipboardList } from 'lucide-react';
+import { z } from 'zod';
 import { errorText, t } from './copy';
-import { PLAN_MAX_FEEDBACK_LENGTH, PLAN_MAX_OTHER_LENGTH, PlanQuestionKind } from './planProtocol';
-import type { PlanAnswer, PlanProposal, PlanQuestion } from './planProtocol';
+import {
+  PLAN_A2UI_CATALOG, PLAN_A2UI_ROOT, PLAN_A2UI_SURFACE, PLAN_A2UI_VERSION, PLAN_MAX_FEEDBACK_LENGTH,
+  PLAN_MAX_OTHER_LENGTH, PlanComponent, PlanQuestionKind, PlanResultKind, planSurfaceMessages, validatePlanResult,
+} from './planProtocol';
+import type { PlanAnswer, PlanProposal, PlanQuestion, PlanResult } from './planProtocol';
 import { PlanPhase, type PlanDraft } from './projectPlan';
 import type { useWorkspace } from './useWorkspace';
 
 type Workspace = ReturnType<typeof useWorkspace>;
+
+enum PlanUiAction {
+  Previous = 'plan_previous',
+  Next = 'plan_next',
+  Skip = 'plan_skip',
+  SkipAll = 'plan_skip_all',
+  Clarify = 'plan_clarify',
+  Revise = 'plan_revise',
+  Approve = 'plan_approve',
+}
+
+function usePlanAction(handler: ActionListener) {
+  const surface = useA2uiSurface();
+  const handle = useEffectEvent(handler);
+  useEffect(() => {
+    // 订阅保持稳定，避免保存答案引起重渲染时重复消费同一次动作。
+    const subscription = surface?.onAction.subscribe((action) => {
+      if (action.sourceComponentId === PLAN_A2UI_ROOT) return handle(action);
+    });
+    return () => subscription?.unsubscribe();
+  }, [surface]);
+  return (name: PlanUiAction, context?: Record<string, unknown>) => {
+    void surface?.dispatchAction({ name, context }, PLAN_A2UI_ROOT);
+  };
+}
 
 function Questions({ state, plan, question }: { state: Workspace; plan: PlanDraft; question: PlanQuestion }) {
   const [answer, setAnswer] = useState<PlanAnswer>(() => plan.answers.find(({ questionId }) => questionId === question.id) ??
@@ -65,13 +96,29 @@ function Questions({ state, plan, question }: { state: Workspace; plan: PlanDraf
     });
   }
 
+  const dispatch = usePlanAction(({ name }) => {
+    switch (name) {
+      case PlanUiAction.Previous:
+        if (plan.questionIndex > 0) return move(-1);
+        return;
+      case PlanUiAction.Next:
+        if (valid && (!last || planningAvailable)) return move(1);
+        return;
+      case PlanUiAction.Skip:
+        if (!last || planningAvailable) return move(1, { questionId: question.id, optionIds: [], skipped: true });
+        return;
+      case PlanUiAction.SkipAll:
+        if (planningAvailable) return move(1, undefined, true);
+    }
+  });
+
   return <>
     <div className="plan-step">
       <span>{t('planQuestionStep')} {plan.questionIndex + 1} / {plan.questions.length}</span>
       {answer.skipped && <span>{t('planSkipped')}</span>}
     </div>
     <p className="plan-input-hint">{t('planClarificationHint')}</p>
-    <fieldset className="plan-questions" disabled={disabled}>
+    <fieldset className="plan-questions" data-plan-a2ui={PlanComponent.Clarification} disabled={disabled}>
       <legend>{question.prompt}</legend>
       <p className="plan-input-hint">{multiple ? t('planMultiple') : t('planSingle')}</p>
       {question.options.map((option) => {
@@ -98,12 +145,14 @@ function Questions({ state, plan, question }: { state: Workspace; plan: PlanDraf
     </fieldset>
     {failed && <div className="error" role="alert">{t('save_failed')}</div>}
     <div className="plan-actions">
-      <button type="button" className="button" disabled={disabled || plan.questionIndex === 0} onClick={() => void move(-1)}>{t('planPrevious')}</button>
+      <button type="button" className="button" disabled={disabled || plan.questionIndex === 0}
+        onClick={() => dispatch(PlanUiAction.Previous)}>{t('planPrevious')}</button>
       <button type="button" className="button" disabled={disabled || (last && !planningAvailable)}
-        onClick={() => void move(1, { questionId: question.id, optionIds: [], skipped: true })}>{t('planSkip')}</button>
-      <button type="button" className="button" disabled={disabled || !planningAvailable} onClick={() => void move(1, undefined, true)}>{t('planSkipAll')}</button>
+        onClick={() => dispatch(PlanUiAction.Skip)}>{t('planSkip')}</button>
+      <button type="button" className="button" disabled={disabled || !planningAvailable}
+        onClick={() => dispatch(PlanUiAction.SkipAll)}>{t('planSkipAll')}</button>
       <button type="button" className="button primary" disabled={disabled || !valid || (last && !planningAvailable)}
-        onClick={() => void move(1)}>{last ? t('planMakeProposal') : t('planNext')}<ArrowRight size={15}/></button>
+        onClick={() => dispatch(PlanUiAction.Next)}>{last ? t('planMakeProposal') : t('planNext')}<ArrowRight size={15}/></button>
     </div>
   </>;
 }
@@ -114,7 +163,7 @@ function Proposal({ plan }: { plan: PlanProposal }) {
     { heading: t('planSteps'), items: plan.steps },
     { heading: t('planAcceptance'), items: plan.acceptance },
   ];
-  return <div className="plan-proposal">
+  return <div className="plan-proposal" data-plan-a2ui={PlanComponent.Proposal}>
     <h2>{plan.title}</h2>
     <p>{plan.overview}</p>
     {sections.map(({ heading, items }) => items.length > 0 && <section key={heading}>
@@ -124,16 +173,100 @@ function Proposal({ plan }: { plan: PlanProposal }) {
   </div>;
 }
 
-export function PlanPane({ state, plan }: { state: Workspace; plan: PlanDraft }) {
+type PlanSurfaceState = { state: Workspace; plan: PlanDraft };
+
+function ReviewActions({ state, plan }: PlanSurfaceState) {
   const [feedbackDraft, setFeedbackDraft] = useState<{ token: string; text: string }>();
   const feedback = feedbackDraft?.token === plan.token ? feedbackDraft?.text ?? '' : '';
   const planningAvailable = !!state.health?.planningEnabled && state.online;
   const generationAvailable = !!state.health?.generationEnabled && state.online;
+  const dispatch = usePlanAction(({ name, context }) => {
+    const token = plan.token;
+    if (state.busy || !token) return;
+    switch (name) {
+      case PlanUiAction.Clarify:
+        if (planningAvailable && !plan.questions.length) return state.clarifyPlan(token);
+        return;
+      case PlanUiAction.Revise:
+        if (planningAvailable && typeof context.feedback === 'string' && context.feedback.trim() &&
+            context.feedback.length <= PLAN_MAX_FEEDBACK_LENGTH) {
+          setFeedbackDraft(undefined);
+          return state.revisePlan(context.feedback, token);
+        }
+        return;
+      case PlanUiAction.Approve:
+        if (generationAvailable && !state.pending) return state.approvePlan();
+    }
+  });
+  return <div className="plan-review">
+    {plan.error && <div className="error" role="alert">{errorText(plan.error)}</div>}
+    <form onSubmit={(event) => {
+      event.preventDefault();
+      dispatch(PlanUiAction.Revise, { feedback: feedback.trim() });
+    }}>
+      <label className="plan-feedback-label">
+        {t('planFeedback')}
+        <textarea className="plan-textarea" placeholder={t('planFeedbackHint')} rows={2} disabled={state.busy}
+          maxLength={PLAN_MAX_FEEDBACK_LENGTH} value={feedback} onChange={(event) => {
+            if (plan.token) setFeedbackDraft({ token: plan.token, text: event.currentTarget.value });
+          }}/>
+      </label>
+      <div className="plan-actions">
+        {!plan.questions.length && <button type="button" className="button"
+          disabled={state.busy || !planningAvailable || !plan.token}
+          onClick={() => dispatch(PlanUiAction.Clarify)}>{t('planClarify')}</button>}
+        <button type="submit" className="button soft" disabled={state.busy || !planningAvailable || !feedback.trim()}>{t('planRevise')}</button>
+        <button type="button" className="button primary" disabled={state.busy || state.pending || !generationAvailable || !plan.token}
+          onClick={() => dispatch(PlanUiAction.Approve)}>{t('planApprove')}<ArrowRight size={15}/></button>
+      </div>
+    </form>
+  </div>;
+}
+
+const PlanSurfaceContext = createContext<PlanSurfaceState | null>(null);
+const planComponentSchema = z.object({ content: DynamicValueSchema });
+const planCatalog = new Catalog<ReactCatalogComponent>(PLAN_A2UI_CATALOG, PLAN_A2UI_VERSION, [
+  createComponentImplementation({ name: PlanComponent.Clarification, schema: planComponentSchema }, ({ props }) => {
+    const context = useContext(PlanSurfaceContext);
+    const result = validatePlanResult(props.content);
+    if (!context || result?.type !== PlanResultKind.Questions) return null;
+    const { state, plan } = context;
+    const question = result.questions[plan.questionIndex];
+    return question ? <Questions key={[plan.id, question.id, state.planReconcile].join(':')} {...context} question={question}/> : null;
+  }),
+  createComponentImplementation({ name: PlanComponent.Proposal, schema: planComponentSchema }, ({ props }) => {
+    const context = useContext(PlanSurfaceContext);
+    const result = validatePlanResult(props.content);
+    if (!context || result?.type !== PlanResultKind.Plan) return null;
+    return <>
+      <Proposal plan={result.plan}/>
+      {context.plan.phase === PlanPhase.Review && <ReviewActions {...context}/>}
+    </>;
+  }),
+]);
+
+function PlanSurface({ result, ...context }: PlanSurfaceState & { result: PlanResult }) {
+  // 只在计划内容更新时重建界面。已保存的答案、题号和租约继续由工作区管理。
+  const messages = JSON.stringify(planSurfaceMessages(result));
+  const [rendered, setRendered] = useState<{ messages: string; surface: SurfaceModel<ReactCatalogComponent> }>();
+  useEffect(() => {
+    const processor = new MessageProcessor([planCatalog]);
+    processor.processMessages(JSON.parse(messages));
+    const surface = processor.getSurface(PLAN_A2UI_SURFACE);
+    if (surface) setRendered({ messages, surface });
+    return () => processor.dispose();
+  }, [messages]);
+  return rendered?.messages === messages && <PlanSurfaceContext.Provider value={context}>
+    <A2uiSurface surface={rendered.surface}/>
+  </PlanSurfaceContext.Provider>;
+}
+
+export function PlanPane({ state, plan }: PlanSurfaceState) {
+  const planningAvailable = !!state.health?.planningEnabled && state.online;
   const stale = plan.phase !== PlanPhase.Built &&
     (state.project?.currentId !== plan.base || state.error === 'plan_stale');
   const interactionError = ['plan_too_large', 'plan_answers_needed', 'plan_changed'].includes(state.error) ? state.error : '';
   const question = plan.questions[plan.questionIndex];
-  const review = plan.phase === PlanPhase.Review && plan.proposal;
   const leased = !navigator.locks && (plan.request?.expiresAt ?? 0) > Date.now();
   const interrupted = plan.phase === PlanPhase.Request && !state.busy && !leased;
   const needsRetry = plan.phase === PlanPhase.Failed || interrupted;
@@ -148,8 +281,8 @@ export function PlanPane({ state, plan }: { state: Workspace; plan: PlanDraft })
       <button type="button" className="button soft" disabled={state.busy || !planningAvailable}
         onClick={() => void state.startPlanning(plan.prompt)}>{t('planRestart')}</button>
     </div> : plan.phase === PlanPhase.Questions && question ?
-      <Questions key={[plan.id, question.id, state.planReconcile].join(':')} state={state} plan={plan} question={question}/> : <>
-        {plan.proposal && <Proposal plan={plan.proposal}/>}
+      <PlanSurface state={state} plan={plan} result={{ type: PlanResultKind.Questions, questions: plan.questions }}/> : <>
+        {plan.proposal && <PlanSurface state={state} plan={plan} result={{ type: PlanResultKind.Plan, plan: plan.proposal }}/>}
         {plan.phase === PlanPhase.Built && <div className="plan-message"><Check size={15}/>{t('planBuilt')}</div>}
         {plan.phase === PlanPhase.Building && <div className="plan-message" role="status"><i className="spinner"/>{t('planBuilding')}</div>}
         {plan.phase === PlanPhase.Request && !interrupted &&
@@ -158,33 +291,6 @@ export function PlanPane({ state, plan }: { state: Workspace; plan: PlanDraft })
           <span>{plan.error ? errorText(plan.error) : t('planInterrupted')}</span>
           <button type="button" className="button soft" disabled={state.busy || !planningAvailable}
             onClick={() => void state.retryPlan()}>{t('planRetry')}</button>
-        </div>}
-        {review && <div className="plan-review">
-          {plan.error && <div className="error" role="alert">{errorText(plan.error)}</div>}
-          <form onSubmit={(event) => {
-            event.preventDefault();
-            const note = feedback.trim();
-            if (!note || !plan.token || !planningAvailable || state.busy) return;
-            setFeedbackDraft(undefined);
-            void state.revisePlan(note, plan.token);
-          }}>
-            <label className="plan-feedback-label">
-              {t('planFeedback')}
-              <textarea className="plan-textarea" placeholder={t('planFeedbackHint')} rows={2} disabled={state.busy}
-                maxLength={PLAN_MAX_FEEDBACK_LENGTH} value={feedback} onChange={(event) => {
-                  if (plan.token) setFeedbackDraft({ token: plan.token, text: event.currentTarget.value });
-                }}/>
-            </label>
-            <div className="plan-actions">
-              {!plan.questions.length && <button type="button" className="button"
-                disabled={state.busy || !planningAvailable || !plan.token}
-                onClick={() => { if (plan.token) void state.clarifyPlan(plan.token); }}>{t('planClarify')}</button>}
-              <button type="submit" className="button soft" disabled={state.busy || !planningAvailable || !feedback.trim()}>{t('planRevise')}</button>
-              <button type="button" className="button primary"
-                disabled={state.busy || state.pending || !generationAvailable || !plan.token}
-                onClick={() => void state.approvePlan()}>{t('planApprove')}<ArrowRight size={15}/></button>
-            </div>
-          </form>
         </div>}
       </>}
   </section>;

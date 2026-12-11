@@ -1,3 +1,5 @@
+import type { AgentToRendererMessage } from '@a2ui/web_core/v1_0';
+
 export enum PlanAction {
   Discover = 'discover',
   Clarify = 'clarify',
@@ -30,6 +32,17 @@ export const PLAN_MAX_SUMMARY_LENGTH = 1_500;
 export const PLAN_MAX_OPTION_DESCRIPTION_LENGTH = 100;
 export const PLAN_OPTION_DESCRIPTIONS_HEADER = 'X-Atoms-Plan-Options';
 export const PLAN_OPTION_DESCRIPTIONS_VALUE = 'descriptions';
+export const PLAN_A2UI_HEADER = 'X-Atoms-Plan-A2UI';
+export const PLAN_A2UI_VERSION = '1.0';
+export const PLAN_A2UI_CATALOG = 'https://atoms-mini.ljx94nb.workers.dev/a2ui/catalogs/plan-v1';
+export const PLAN_A2UI_SURFACE = 'plan';
+export const PLAN_A2UI_ROOT = 'root';
+const PLAN_A2UI_CONTENT = '/content';
+
+export enum PlanComponent {
+  Clarification = 'PlanClarification',
+  Proposal = 'PlanProposal',
+}
 
 const MAX_QUESTIONS = 3;
 const MIN_OPTIONS = 2;
@@ -77,6 +90,19 @@ export interface PlanRequest {
 
 export type PlanResult = { type: PlanResultKind.Questions; questions: PlanQuestion[] } |
   { type: PlanResultKind.Plan; plan: PlanProposal };
+
+export function planSurfaceMessages(result: PlanResult): AgentToRendererMessage[] {
+  const surfaceId = PLAN_A2UI_SURFACE;
+  // 组件和绑定路径由应用决定，模型只提供已经校验的业务内容。
+  return [
+    { version: PLAN_A2UI_VERSION, createSurface: { surfaceId, catalogId: PLAN_A2UI_CATALOG } },
+    { version: PLAN_A2UI_VERSION, updateComponents: { surfaceId, components: [{
+      id: PLAN_A2UI_ROOT, component: result.type === PlanResultKind.Questions ? PlanComponent.Clarification : PlanComponent.Proposal,
+      content: { '@path': PLAN_A2UI_CONTENT },
+    }] } },
+    { version: PLAN_A2UI_VERSION, updateDataModel: { surfaceId, path: PLAN_A2UI_CONTENT, value: result } },
+  ];
+}
 
 function recordWithKeys(value: unknown, keys: string[]): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value) &&
@@ -153,4 +179,28 @@ export function validatePlanResult(value: unknown, action?: PlanAction): PlanRes
     return { type: PlanResultKind.Questions, questions: value.questions };
   }
   return undefined;
+}
+
+function readSurfaceMessage(message: unknown, kind: string, fields: string[]): Record<string, unknown> | undefined {
+  if (!recordWithKeys(message, ['version', kind]) || message.version !== PLAN_A2UI_VERSION) return;
+  const payload = message[kind];
+  if (recordWithKeys(payload, ['surfaceId', ...fields]) && payload.surfaceId === PLAN_A2UI_SURFACE) return payload;
+}
+
+export function readPlanResponse(value: unknown, action: PlanAction): PlanResult | undefined {
+  // 新客户端可能在旧 Worker 或回滚期间收到原有的业务 JSON。
+  if (!Array.isArray(value)) return validatePlanResult(value, action);
+  if (value.length !== 3) return;
+  const create = readSurfaceMessage(value[0], 'createSurface', ['catalogId']);
+  const update = readSurfaceMessage(value[1], 'updateComponents', ['components']);
+  const data = readSurfaceMessage(value[2], 'updateDataModel', ['path', 'value']);
+  if (create?.catalogId !== PLAN_A2UI_CATALOG || data?.path !== PLAN_A2UI_CONTENT ||
+      !Array.isArray(update?.components) || update.components.length !== 1) return;
+  const [root] = update.components;
+  if (!recordWithKeys(root, ['id', 'component', 'content']) || root.id !== PLAN_A2UI_ROOT ||
+      !recordWithKeys(root.content, ['@path']) || root.content['@path'] !== PLAN_A2UI_CONTENT) return;
+  const result = validatePlanResult(data.value, action);
+  if (!result) return;
+  const component = result.type === PlanResultKind.Questions ? PlanComponent.Clarification : PlanComponent.Proposal;
+  if (root.component === component) return result;
 }

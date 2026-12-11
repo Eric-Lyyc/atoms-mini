@@ -3,6 +3,7 @@ export { PublishedWork, WorkspaceStore } from './cloud';
 
 import { generate } from './ark';
 import { generatePlan, readPlanRequest } from './plan';
+import { PLAN_A2UI_HEADER, PLAN_A2UI_VERSION, planSurfaceMessages } from '../src/planProtocol';
 import { Direction, ErrorCode, GenerationError, jsonError, JSON_HEADERS, readGenerationRequest } from './protocol';
 
 interface Env extends CloudEnv {
@@ -84,7 +85,9 @@ export default {
         const input = await readPlanRequest(request);
         requestId = input.requestId;
         if (!(await limiter.limit({ key: ip })).success) throw new GenerationError(ErrorCode.RateLimited, 429, requestId);
-        return Response.json(await generatePlan(request, input, model, key), { headers: JSON_HEADERS });
+        const result = await generatePlan(request, input, model, key);
+        const body = request.headers.get(PLAN_A2UI_HEADER) === PLAN_A2UI_VERSION ? planSurfaceMessages(result) : result;
+        return Response.json(body, { headers: JSON_HEADERS });
       }
       const input = await readGenerationRequest(request);
       requestId = input.requestId;

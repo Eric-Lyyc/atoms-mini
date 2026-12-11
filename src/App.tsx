@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
-import type { FormEvent, KeyboardEvent } from 'react';
+import { Component, lazy, Suspense, useEffect, useRef, useState } from 'react';
+import type { FormEvent, KeyboardEvent, ReactNode } from 'react';
 import {
   ArrowDownToLine, ArrowUp, ArrowUpRight, Box, Check, Code2, Columns2, Copy, Cloud, ClipboardList,
   FlaskConical, Folder, GitCompareArrows, History, LayoutTemplate, ListTodo, Menu,
@@ -7,7 +7,6 @@ import {
 } from 'lucide-react';
 import { Stage } from './agent';
 import { errorText, t } from './copy';
-import { PlanPane } from './PlanPane';
 import { PlanPhase } from './projectPlan';
 import { PLAN_MAX_PROMPT_LENGTH } from './planProtocol';
 import { PreviewPane } from './PreviewPane';
@@ -21,6 +20,24 @@ import type { Candidate, ComposerSettings, Metrics } from './types';
 import { useWorkspace } from './useWorkspace';
 
 type Workspace = ReturnType<typeof useWorkspace>;
+const PlanPane = lazy(async () => ({ default: (await import('./PlanPane')).PlanPane }));
+
+class PlanPaneBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  render() {
+    if (!this.state.failed) return this.props.children;
+    // 发布后旧页面可能请求已替换的代码块，刷新可拿到对应的新资源。
+    return <div className="plan-message" role="alert">
+      <span>{t('planLoadFailed')}</span>
+      <button type="button" className="button soft" onClick={() => window.location.reload()}>{t('reloadPage')}</button>
+    </div>;
+  }
+}
 
 enum View {
   Preview = 'preview',
@@ -457,7 +474,12 @@ function StagePane({ state, project, viewing, onViewing }: { state: Workspace; p
       {comparing ? <>
         <div className="compare-heading"><div><span className="eyebrow"><Columns2 size={15}/>{last.sequential ? t('sequence') : t('parallel')}</span><h2>{t('compareTitle')}</h2><p>{t('compareHint')}</p></div><button type="button" className="button soft" disabled={state.busy} onClick={() => void state.discardCompare()}>{t('cancelCompare')}</button></div>
         <div className="compare-grid">{comparing.map((candidate) => <CandidateCard key={last.id + candidate.direction} candidate={candidate} project={project} state={state}/>)}</div>
-      </> : viewing === View.Plan && state.plan ? <PlanPane key={state.plan.id} state={state} plan={state.plan}/>
+      </> : viewing === View.Plan && state.plan ?
+        <PlanPaneBoundary key={state.plan.id}>
+          <Suspense fallback={<div className="plan-message" role="status"><i className="spinner"/>{t('planWorking')}</div>}>
+            <PlanPane state={state} plan={state.plan}/>
+          </Suspense>
+        </PlanPaneBoundary>
         : viewing === View.Code && canExport ? <div className="code-panel">
         <div className="code-top"><span><Terminal size={16}/> {version.artifact.title}.html</span><button type="button" className="button soft" onClick={() => void copy()}>{copied ? <Check size={15}/> : <Copy size={15}/>} {copied ? t('copied') : t('copy')}</button></div>
         <pre tabIndex={0}><code>{source()}</code></pre>
