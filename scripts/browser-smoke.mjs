@@ -379,7 +379,10 @@ try {
     const builds = [];
     const prompt = '做一个团队费用分摊工具';
     const questions = [
-      { id: 'audience', kind: 'single', prompt: '谁会使用这个工具？', options: [{ id: 'team', label: '项目团队' }, { id: 'self', label: '个人使用' }] },
+      { id: 'audience', kind: 'single', prompt: '谁会使用这个工具？', options: [
+        { id: 'team', label: '项目团队', description: '用参与人列表核对并结算团队支出。' },
+        { id: 'self', label: '个人使用', description: '记录个人支出并计算每次分摊金额。' },
+      ] },
       { id: 'reports', kind: 'multiple', prompt: '需要哪些输出？', options: [{ id: 'summary', label: '分摊汇总' }, { id: 'reconcile', label: '待核账列表' }] },
       { id: 'color', kind: 'single', prompt: '希望采用哪个配色？', options: [{ id: 'calm', label: '浅色' }, { id: 'bold', label: '深色' }] },
     ];
@@ -415,7 +418,8 @@ try {
     await planButton('计划').click();
     await planner.getByRole('textbox', { name: '描述你想做的应用' }).fill(prompt);
     await planButton('开始计划').click();
-    await planner.getByRole('radio', { name: '项目团队' }).check();
+    await planner.getByText('用参与人列表核对并结算团队支出。', { exact: true }).waitFor();
+    await planner.getByRole('radio', { name: '项目团队', exact: true }).check();
     await planButton('下一题').click();
     await planner.getByRole('checkbox', { name: '分摊汇总' }).check();
     await planner.getByRole('checkbox', { name: '其他' }).check();
@@ -449,6 +453,9 @@ try {
     assert.equal(builds.length, 1);
     assert.equal(builds[0].prompt, prompt);
     assert.match(builds[0].planBrief, /月度账单/);
+    assert.deepEqual(JSON.parse(builds[0].planBrief).answers[0].selected, [
+      { label: '项目团队', description: '用参与人列表核对并结算团队支出。' },
+    ]);
     await planner.reload();
     await planner.frameLocator('.stage-pane iframe.preview-frame').getByRole('heading', { name: '费用工作台' }).waitFor();
     assert.equal(builds.length, 1);

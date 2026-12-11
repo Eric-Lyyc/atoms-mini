@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   MAX_GENERATION_SOURCE_BYTES, MAX_GENERATION_REQUEST_BYTES, PLAN_MAX_FEEDBACK_LENGTH, PLAN_MAX_OTHER_LENGTH,
-  PLAN_MAX_PROMPT_LENGTH, PLAN_MAX_SUMMARY_LENGTH, PlanQuestionKind, PlanResultKind,
+  PLAN_MAX_OPTION_DESCRIPTION_LENGTH, PLAN_MAX_PROMPT_LENGTH, PLAN_MAX_SUMMARY_LENGTH, PlanAction, PlanQuestionKind, PlanResultKind,
 } from './planProtocol';
 import { PlanPhase, planRequest, type PlanAnswersRevision } from './projectPlan';
 import {
@@ -375,6 +375,55 @@ test('stale tabs cannot write or submit unseen answers or update an unseen propo
   assert.equal((await store.readProject(project.id)).plan?.proposal?.title, 'Updated board');
 });
 
+test('clarifying an existing proposal revokes approval and carries the selected scope through the next proposal', async () => {
+  const store = await import('./storage');
+  const project = await store.createProject(ProjectKind.Real);
+  const initial = await store.startPlan(project.id, 'Build an event page');
+  assert.ok(initial.plan?.request);
+  const { id } = initial.plan;
+  const initialProposal = { title: 'Event', overview: 'Event details', decisions: ['List sessions'],
+    steps: ['Show event information'], acceptance: ['Sessions are visible'] };
+  const reviewed = await store.resolvePlanRequest(project.id, id, initial.plan.request.id, {
+    type: PlanResultKind.Plan, plan: initialProposal,
+  });
+  assert.ok(reviewed.plan?.token);
+  const oldToken = reviewed.plan.token;
+  await assert.rejects(store.requestNextPlan(project.id, id, { clarify: 'stale-token' }), /plan_changed/);
+  const clarifying = await store.requestNextPlan(project.id, id, { clarify: oldToken });
+  assert.ok(clarifying.plan?.request);
+  assert.equal(clarifying.plan.request.action, PlanAction.Clarify);
+  assert.deepEqual(planRequest(clarifying.plan).previousPlan, initialProposal);
+  assert.equal(clarifying.plan.token, undefined);
+  await assert.rejects(store.approvePlan(project.id, id, oldToken), /plan_changed/);
+  const question = { id: 'scope', prompt: 'How far should registration go?', kind: PlanQuestionKind.Single, options: [
+    { id: 'view', label: 'View agenda', description: 'Show the event sessions and venue.' },
+    { id: 'register', label: 'Register', description: 'Allow registration and cancellation, including when capacity is reached.' },
+  ] };
+  const asked = await store.resolvePlanRequest(project.id, id, clarifying.plan.request.id, {
+    type: PlanResultKind.Questions, questions: [question],
+  });
+  assert.equal(asked.runs.length, 0);
+  const answered = await store.updatePlanAnswers(project.id, id, { revision: asked.plan?.answersRevision ?? 0,
+    answer: { questionId: 'scope', optionIds: ['register'] },
+  });
+  const proposing = await store.requestNextPlan(project.id, id, { revision: answered.plan?.answersRevision ?? 0, skipAll: false });
+  assert.ok(proposing.plan?.request);
+  const input = planRequest(proposing.plan);
+  assert.equal(input.action, PlanAction.Propose);
+  assert.deepEqual(input.questions?.[0].options, question.options);
+  assert.deepEqual(input.answers?.[0].optionIds, ['register']);
+  const ready = await store.resolvePlanRequest(project.id, id, proposing.plan.request.id, {
+    type: PlanResultKind.Plan, plan: { ...initialProposal, decisions: [question.options[1].description] },
+  });
+  assert.ok(ready.plan?.token);
+  assert.notEqual(ready.plan.token, oldToken);
+  assert.equal(ready.runs.length, 0);
+  await assert.rejects(store.requestNextPlan(project.id, id, { clarify: ready.plan.token }), /plan_changed/);
+  const approved = await store.approvePlan(project.id, id, ready.plan.token);
+  const { label, description } = question.options[1];
+  assert.deepEqual(JSON.parse(approved.brief).answers, [{ question: question.prompt, selected: [{ label, description }] }]);
+});
+
 test('expired plans and builds recover without Web Locks and never start a second request or run automatically', async (t) => {
   const store = await import('./storage');
   const start = Date.now();
@@ -462,7 +511,10 @@ test('the largest valid plan, answers, and feedback fit with a full UTF-8 HTML s
   const proposal = { title: denseText(100), overview: denseText(480), decisions: textList(), steps: textList(), acceptance: textList() };
   const questions = Array.from({ length: 3 }, (_, index) => ({
     id: 'question' + String(index).padStart(32, '0'), prompt: denseText(180, String(index)), kind: PlanQuestionKind.Multiple,
-    options: Array.from({ length: 6 }, (_, i) => ({ id: 'opt' + String(i).padStart(37, '0'), label: denseText(120, String(i)) })),
+    options: Array.from({ length: 6 }, (_, i) => ({
+      id: 'opt' + String(i).padStart(37, '0'), label: denseText(120, String(i)),
+      description: denseText(PLAN_MAX_OPTION_DESCRIPTION_LENGTH),
+    })),
   }));
   const htmlPrefix = '<html><!--中-->';
   const htmlSuffix = '</html>';
@@ -495,6 +547,7 @@ test('the largest valid plan, answers, and feedback fit with a full UTF-8 HTML s
   const incoming = await readPlanRequest(request('plan', planRequest(revised.plan)));
   assert.equal(incoming.feedback, feedback);
   assert.equal(incoming.answers?.[0].optionIds.length, 6);
+  assert.equal(incoming.questions?.[0].options[0].description, questions[0].options[0].description);
   const latest = await store.resolvePlanRequest(project.id, id, revised.plan.request.id, { type: PlanResultKind.Plan, plan: proposal });
   assert.ok(latest.plan?.token);
   const approved = await store.approvePlan(project.id, id, latest.plan.token);
@@ -506,6 +559,7 @@ test('the largest valid plan, answers, and feedback fit with a full UTF-8 HTML s
   const parsed = await readGenerationRequest(request('generate', build));
   assert.equal(parsed.html, html);
   assert.equal(JSON.parse(parsed.planBrief!).feedback, feedback);
+  assert.equal(JSON.parse(parsed.planBrief!).answers[0].selected[0].description, questions[0].options[0].description);
   await assert.rejects(readGenerationRequest(request('generate', { ...build, html: html + '中' })), /payload_too_large/);
   await assert.rejects(readGenerationRequest(request('generate', { ...build, planBrief: undefined })), /payload_too_large/);
 });

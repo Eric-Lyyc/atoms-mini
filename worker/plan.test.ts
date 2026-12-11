@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { PLAN_REQUEST_MAX_BYTES } from '../src/planProtocol';
+import {
+  PLAN_MAX_OPTION_DESCRIPTION_LENGTH, PLAN_OPTION_DESCRIPTIONS_HEADER, PLAN_OPTION_DESCRIPTIONS_VALUE, PLAN_REQUEST_MAX_BYTES,
+} from '../src/planProtocol';
 import worker from './index';
 
 const origin = 'https://atoms-mini.example';
@@ -18,17 +20,23 @@ const env = {
 };
 const expense = {
   id: 'expense', kind: 'single', prompt: '怎么分摊？',
-  options: [{ id: 'equal', label: '均分' }, { id: 'amount', label: '按金额' }],
+  options: [
+    { id: 'equal', label: '均分', description: '按人数等分总费用。' },
+    { id: 'amount', label: '按金额', description: '为每位参与者录入各自承担的金额。' },
+  ],
 };
 const scheme = {
   title: '费用分摊', overview: '记录并拆分支出', decisions: ['先支持均分'],
   steps: ['添加支出'], acceptance: ['可以查看每个人应付金额'],
 };
 
-function post(path: 'plan' | 'generate', input: Record<string, unknown>, extraHeaders?: HeadersInit) {
+function post(path: 'plan' | 'generate', input: Record<string, unknown>, extraHeaders?: Record<string, string>) {
   return new Request(origin + '/api/' + path, {
     method: 'POST',
-    headers: { Origin: origin, 'Content-Type': 'application/json', ...extraHeaders },
+    headers: {
+      Origin: origin, 'Content-Type': 'application/json',
+      ...(path === 'plan' ? { [PLAN_OPTION_DESCRIPTIONS_HEADER]: PLAN_OPTION_DESCRIPTIONS_VALUE } : {}), ...extraHeaders,
+    },
     body: JSON.stringify({ requestId: 'fixture', prompt, ...input }),
   });
 }
@@ -57,8 +65,81 @@ test('plans use the deployed model and accept only a valid response for the curr
   assert.equal(provider.model, backup);
   assert.equal(provider.stream, false);
   assert.equal(JSON.parse(provider.messages[1].content).answers[0].optionIds[0], 'equal');
+  assert.deepEqual(JSON.parse(provider.messages[1].content).questions[0].options, expense.options);
   assert.equal(JSON.stringify(provider).includes('mock-worker-credential'), false);
   assert.equal(upstream.mock.callCount(), 3);
+});
+
+test('legacy planning callers receive and can submit options with labels only', async (t) => {
+  const questions = { type: 'questions', questions: [expense] };
+  const proposal = { type: 'plan', plan: scheme };
+  const output = [questions, proposal];
+  const upstream = t.mock.method(globalThis, 'fetch', async () => planResponse(output.shift()));
+  const discovery = post('plan', { action: 'discover' });
+  discovery.headers.delete(PLAN_OPTION_DESCRIPTIONS_HEADER);
+  const discovered = await worker.fetch(discovery, env);
+  assert.equal(discovered.status, 200);
+  const legacyQuestions = await discovered.json();
+  assert.deepEqual(legacyQuestions, { ...questions, questions: [{
+    ...expense, options: expense.options.map(({ id, label }) => ({ id, label })),
+  }] });
+  const response = post('plan', {
+    action: 'propose', questions: legacyQuestions.questions, answers: [{ questionId: 'expense', optionIds: ['equal'] }],
+  });
+  response.headers.delete(PLAN_OPTION_DESCRIPTIONS_HEADER);
+  const proposed = await worker.fetch(response, env);
+  assert.equal(proposed.status, 200);
+  assert.deepEqual(await proposed.json(), proposal);
+  assert.equal(upstream.mock.callCount(), 2);
+});
+
+test('discovery requires actionable questions for an app idea and accepts a fully specified proposal', async (t) => {
+  const proposal = { type: 'plan', plan: scheme };
+  const questions = { type: 'questions', questions: [expense] };
+  const output = [proposal, questions, proposal, proposal, proposal];
+  const upstream = t.mock.method(globalThis, 'fetch', async (_url: unknown, _init?: RequestInit) => planResponse(output.shift()));
+  const bare = { action: 'discover', prompt: '做一个费用分摊应用。' };
+  assert.equal((await worker.fetch(post('plan', bare), env)).status, 502);
+  const discovered = await worker.fetch(post('plan', bare), env);
+  assert.equal(discovered.status, 200);
+  assert.deepEqual(await discovered.json(), questions);
+  const direct = await worker.fetch(post('plan', {
+    action: 'discover', prompt: '只输入金额与人数，均分费用，结果仅显示每个人的金额。不保存历史。',
+  }), env);
+  assert.equal(direct.status, 200);
+  assert.deepEqual(await direct.json(), proposal);
+  assert.equal((await worker.fetch(post('plan', { ...bare, prompt: '费用分摊。先问我关键需求。' }), env)).status, 502);
+  assert.equal((await worker.fetch(post('plan', { ...bare, prompt: '做一个费用分摊应用，不用先问我。' }), env)).status, 200);
+  const systemPrompt = JSON.parse(upstream.mock.calls[0].arguments[1]?.body as string).messages[0].content;
+  assert.match(systemPrompt, /本次必须返回 1–3 道澄清问题/);
+  assert.equal(upstream.mock.callCount(), 5);
+});
+
+test('follow-up clarification validates its proposal context and requires explained choices', async (t) => {
+  const questions = { type: 'questions', questions: [expense] };
+  const missingExplanation = { ...questions, questions: [{ ...expense,
+    options: expense.options.map(({ id, label }) => ({ id, label })),
+  }] };
+  const output = [{ type: 'plan', plan: scheme }, missingExplanation, questions];
+  const upstream = t.mock.method(globalThis, 'fetch', async (_url: unknown, _init?: RequestInit) => planResponse(output.shift()));
+  const followUp = { action: 'clarify', previousPlan: scheme };
+  const tooLong = { ...expense, options: expense.options.map((option) => ({
+    ...option, description: '长'.repeat(PLAN_MAX_OPTION_DESCRIPTION_LENGTH + 1),
+  })) };
+  for (const invalid of [{ action: 'clarify' }, { ...followUp, feedback: '改变范围' }, {
+    action: 'propose', questions: [tooLong], answers: [{ questionId: 'expense', optionIds: ['equal'] }],
+  }]) {
+    assert.equal((await worker.fetch(post('plan', invalid), env)).status, 400);
+  }
+  assert.equal(upstream.mock.callCount(), 0);
+  assert.equal((await worker.fetch(post('plan', followUp), env)).status, 502);
+  assert.equal((await worker.fetch(post('plan', followUp), env)).status, 502);
+  const response = await worker.fetch(post('plan', followUp), env);
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), questions);
+  const input = JSON.parse(JSON.parse(upstream.mock.calls[0].arguments[1]?.body as string).messages[1].content);
+  assert.equal(input.action, 'clarify');
+  assert.deepEqual(input.previousPlan, scheme);
 });
 
 test('race splits configured providers on the same upstream payload without using a caller model selector', async (t) => {

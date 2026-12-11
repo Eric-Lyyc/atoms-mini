@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { PlanAction } from './planProtocol';
+import { PLAN_OPTION_DESCRIPTIONS_HEADER, PLAN_OPTION_DESCRIPTIONS_VALUE, PlanAction } from './planProtocol';
 import { fetchPlan, PlanPhase, type PlanDraft } from './projectPlan';
 
 test('a slow planning fetch is canceled before its stored lease can be taken over', async (t) => {
@@ -20,6 +20,8 @@ test('a slow planning fetch is canceled before its stored lease can be taken ove
   };
   const owner = new AbortController();
   const planned = fetchPlan(draft, owner.signal);
+  assert.equal(new Headers(fetchMock.mock.calls[0]?.arguments[1]?.headers).get(PLAN_OPTION_DESCRIPTIONS_HEADER),
+    PLAN_OPTION_DESCRIPTIONS_VALUE);
   const transportSignal = fetchMock.mock.calls[0]?.arguments[1]?.signal;
   assert.ok(transportSignal);
   assert.deepEqual(timeout.mock.calls.map((call) => call.arguments), [[90_000]]);

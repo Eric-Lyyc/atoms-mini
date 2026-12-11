@@ -294,7 +294,8 @@ export function updatePlanAnswers(id: string, planId: string, change: ({ answer:
   });
 }
 
-type PlanContinuation = { retry: string } | { feedback: string; token: string } | { skipAll: boolean; revision: PlanAnswersRevision };
+type PlanContinuation = { retry: string } | { clarify: string } | { feedback: string; token: string } |
+  { skipAll: boolean; revision: PlanAnswersRevision };
 
 export function requestNextPlan(id: string, planId: string, continuation: PlanContinuation, lockHeld = false): Promise<Project> {
   return modify(id, (project) => {
@@ -308,6 +309,12 @@ export function requestNextPlan(id: string, planId: string, continuation: PlanCo
       }
       assertPlanRequestIdle(draft, lockHeld);
       ({ action, feedback } = previous);
+    } else if ('clarify' in continuation) {
+      if (draft.phase !== PlanPhase.Review || !draft.proposal || draft.token !== continuation.clarify || draft.questions.length) {
+        throw new Error(StorageError.PlanChanged);
+      }
+      // 补问和撤销旧批准令牌一起提交，其他标签页不能继续批准原方案。
+      action = PlanAction.Clarify;
     } else if ('feedback' in continuation) {
       if (draft.phase !== PlanPhase.Review || !draft.proposal || draft.token !== continuation.token) {
         throw new Error(StorageError.PlanChanged);

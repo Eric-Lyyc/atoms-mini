@@ -70,14 +70,23 @@ function Questions({ state, plan, question }: { state: Workspace; plan: PlanDraf
       <span>{t('planQuestionStep')} {plan.questionIndex + 1} / {plan.questions.length}</span>
       {answer.skipped && <span>{t('planSkipped')}</span>}
     </div>
+    <p className="plan-input-hint">{t('planClarificationHint')}</p>
     <fieldset className="plan-questions" disabled={disabled}>
       <legend>{question.prompt}</legend>
       <p className="plan-input-hint">{multiple ? t('planMultiple') : t('planSingle')}</p>
-      {question.options.map((option) => <label className="plan-option" key={option.id}>
-        <input type={multiple ? 'checkbox' : 'radio'} name={name} checked={answer.optionIds.includes(option.id)}
-          onChange={(event) => choose(option.id, event.currentTarget.checked)}/>
-        <span>{option.label}</span>
-      </label>)}
+      {question.options.map((option) => {
+        const labelId = name + '-label-' + option.id;
+        const descriptionId = name + '-description-' + option.id;
+        return <label className="plan-option" key={option.id}>
+          <input type={multiple ? 'checkbox' : 'radio'} name={name} checked={answer.optionIds.includes(option.id)}
+            aria-labelledby={labelId} aria-describedby={option.description ? descriptionId : undefined}
+            onChange={(event) => choose(option.id, event.currentTarget.checked)}/>
+          <span className="plan-option-copy">
+            <span id={labelId}>{option.label}</span>
+            {option.description && <small id={descriptionId}>{option.description}</small>}
+          </span>
+        </label>;
+      })}
       <label className="plan-option">
         <input type={multiple ? 'checkbox' : 'radio'} name={name} checked={answer.other !== undefined}
           onChange={(event) => chooseOther(event.currentTarget.checked)}/>
@@ -167,6 +176,9 @@ export function PlanPane({ state, plan }: { state: Workspace; plan: PlanDraft })
                 }}/>
             </label>
             <div className="plan-actions">
+              {!plan.questions.length && <button type="button" className="button"
+                disabled={state.busy || !planningAvailable || !plan.token}
+                onClick={() => { if (plan.token) void state.clarifyPlan(plan.token); }}>{t('planClarify')}</button>}
               <button type="submit" className="button soft" disabled={state.busy || !planningAvailable || !feedback.trim()}>{t('planRevise')}</button>
               <button type="button" className="button primary"
                 disabled={state.busy || state.pending || !generationAvailable || !plan.token}
