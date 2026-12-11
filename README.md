@@ -61,7 +61,7 @@ npm run deploy -- --keep-vars --var GENERATION_ENABLED:true --var GENERATION_MOD
   --var WORKSPACE_SYNC_ENABLED:true --var PUBLISHING_ENABLED:true
 ```
 
-主模型为豆包 Seed 2.1 Lite（`doubao-seed-2-1-lite-260915`），备用模型为 DeepSeek V4.1 Flash Economy（`deepseek-v4-1-flash-economy-261017`）。二者共用同一个方舟账号、密钥与北京端点，对应 `wrangler.jsonc` 的 `LLM_MODEL` 和 `LLM_BACKUP_MODEL`。计划和单路构建使用部署时选定的模型。两路赛马分别使用豆包和 DeepSeek，失败的候选保留自己的错误结果。
+主模型为 DeepSeek V4.1 Flash Economy（`deepseek-v4-1-flash-economy-261017`），备用模型为豆包 Seed 2.1 Lite（`doubao-seed-2-1-lite-260915`）。二者共用同一个方舟账号、密钥与北京端点，对应 `wrangler.jsonc` 的 `LLM_MODEL` 和 `LLM_BACKUP_MODEL`。计划和单路构建使用部署时选定的模型。两路赛马的 A 路使用 DeepSeek，B 路使用豆包，失败的候选保留自己的错误结果。
 
 ```bash
 npm run deploy -- --keep-vars --var GENERATION_ENABLED:true --var GENERATION_MODEL_ROLE:backup \

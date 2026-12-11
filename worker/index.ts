@@ -26,8 +26,8 @@ enum ModelRole {
   Backup = 'backup',
 }
 
-const DEFAULT_PRIMARY_MODEL = 'doubao-seed-2-1-lite-260915';
-const DEFAULT_BACKUP_MODEL = 'deepseek-v4-1-flash-economy-261017';
+const DEFAULT_PRIMARY_MODEL = 'deepseek-v4-1-flash-economy-261017';
+const DEFAULT_BACKUP_MODEL = 'doubao-seed-2-1-lite-260915';
 
 function configuredModel(env: Env): string | undefined {
   // 每次请求只选部署指定的模型。请求失败仍使用原有错误与回放路径。
