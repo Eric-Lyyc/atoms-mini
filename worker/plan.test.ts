@@ -70,6 +70,38 @@ test('plans use the deployed model and accept only a valid response for the curr
   assert.equal(upstream.mock.callCount(), 3);
 });
 
+test('A2UI-aware clients receive one versioned surface for the validated question or proposal', async (t) => {
+  const results = [{ type: 'questions', questions: [expense] }, { type: 'plan', plan: scheme }];
+  t.mock.method(globalThis, 'fetch', async () => planResponse(results.shift()));
+  const capability = { 'X-Atoms-Plan-A2UI': '1.0' };
+  const responses = [
+    await worker.fetch(post('plan', { action: 'discover' }, capability), env),
+    await worker.fetch(post('plan', {
+      action: 'propose', questions: [expense], answers: [{ questionId: 'expense', optionIds: ['equal'] }],
+    }, capability), env),
+  ];
+  const expected = [
+    ['PlanClarification', { type: 'questions', questions: [expense] }],
+    ['PlanProposal', { type: 'plan', plan: scheme }],
+  ];
+  for (const [index, response] of responses.entries()) {
+    assert.equal(response.status, 200);
+    const [create, components, data] = await response.json();
+    const surface = create.createSurface.surfaceId;
+    assert.equal(create.version, '1.0');
+    assert.match(create.createSurface.catalogId, /plan/);
+    assert.deepEqual(components, {
+      version: '1.0', updateComponents: {
+        surfaceId: surface,
+        components: [{ id: 'root', component: expected[index][0], content: { '@path': '/content' } }],
+      },
+    });
+    assert.deepEqual(data, {
+      version: '1.0', updateDataModel: { surfaceId: surface, path: '/content', value: expected[index][1] },
+    });
+  }
+});
+
 test('legacy planning callers receive and can submit options with labels only', async (t) => {
   const questions = { type: 'questions', questions: [expense] };
   const proposal = { type: 'plan', plan: scheme };

@@ -1,7 +1,8 @@
 import {
   PlanAction, type PlanAnswer, type PlanProposal, type PlanQuestion, type PlanRequest, type PlanResult,
   PLAN_OPTION_DESCRIPTIONS_HEADER, PLAN_OPTION_DESCRIPTIONS_VALUE,
-  PLAN_REQUEST_LEASE_GRACE_MS, PLAN_REQUEST_MAX_BYTES, PLAN_REQUEST_TIMEOUT_MS, validatePlanResult,
+  PLAN_A2UI_HEADER, PLAN_A2UI_VERSION, PLAN_REQUEST_LEASE_GRACE_MS, PLAN_REQUEST_MAX_BYTES, PLAN_REQUEST_TIMEOUT_MS,
+  readPlanResponse,
 } from './planProtocol';
 
 export enum PlanPhase {
@@ -68,6 +69,7 @@ export async function fetchPlan(draft: PlanDraft, signal: AbortSignal): Promise<
     method: 'POST', headers: {
       'Content-Type': 'application/json',
       [PLAN_OPTION_DESCRIPTIONS_HEADER]: PLAN_OPTION_DESCRIPTIONS_VALUE,
+      [PLAN_A2UI_HEADER]: PLAN_A2UI_VERSION,
     }, body, signal: transport,
   }).catch(() => {
     checkDeadline();
@@ -79,7 +81,7 @@ export async function fetchPlan(draft: PlanDraft, signal: AbortSignal): Promise<
     const code = (output as { code?: unknown } | null)?.code;
     throw new Error(typeof code === 'string' && /^[a-z_]{1,64}$/.test(code) ? code : 'service_unavailable');
   }
-  const result = validatePlanResult(output, input.action);
+  const result = readPlanResponse(output, input.action);
   if (!result) throw new Error('invalid_output');
   return result;
 }
