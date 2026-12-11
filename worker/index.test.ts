@@ -55,7 +55,7 @@ test('health and disabled requests avoid the provider and report the comparison 
   assert.deepEqual(await health.json(), {
     ok: true,
     generationEnabled: false,
-    model: 'doubao-seed-2-1-lite-260915',
+    model: 'deepseek-v4-1-flash-economy-261017',
     comparisonSequential: true,
     planningEnabled: false,
     raceModels: null,
@@ -67,7 +67,7 @@ test('health and disabled requests avoid the provider and report the comparison 
 });
 
 test('the selected Ark backup reports completion usage and never retries with another model', async (t) => {
-  const backup = 'deepseek-v4-1-flash-economy-261017';
+  const backup = 'doubao-seed-2-1-lite-260915';
   const finishWithUsage = { ...finish('stop'), usage: { prompt_tokens: 21, completion_tokens: 34 } };
   let limited = false;
   const upstream = t.mock.method(globalThis, 'fetch', async (_url: unknown, _init?: RequestInit) =>
