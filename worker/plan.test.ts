@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   PLAN_MAX_OPTION_DESCRIPTION_LENGTH, PLAN_OPTION_DESCRIPTIONS_HEADER, PLAN_OPTION_DESCRIPTIONS_VALUE, PLAN_REQUEST_MAX_BYTES,
+  PLAN_REQUEST_TIMEOUT_MS,
 } from '../src/planProtocol';
 import worker from './index';
 
@@ -48,7 +49,7 @@ function planResponse(result: unknown): Response {
 test('plans use the deployed model and accept only a valid response for the current step', async (t) => {
   const questions = { type: 'questions', questions: [expense] };
   const proposal = { type: 'plan', plan: scheme };
-  const output = [questions, proposal, questions];
+  const output = [questions, proposal, questions, questions];
   const upstream = t.mock.method(globalThis, 'fetch', async (_url: unknown, _init?: RequestInit) => planResponse(output.shift()));
   const target = { ...env, GENERATION_MODEL_ROLE: 'backup' };
   const discovered = await worker.fetch(post('plan', { action: 'discover', existingSummary: '已有分摊界面' }), target);
@@ -67,7 +68,74 @@ test('plans use the deployed model and accept only a valid response for the curr
   assert.equal(JSON.parse(provider.messages[1].content).answers[0].optionIds[0], 'equal');
   assert.deepEqual(JSON.parse(provider.messages[1].content).questions[0].options, expense.options);
   assert.equal(JSON.stringify(provider).includes('mock-worker-credential'), false);
-  assert.equal(upstream.mock.callCount(), 3);
+  assert.equal(upstream.mock.callCount(), 4);
+});
+
+test('planning retries invalid output once with the same model and original input, then returns A2UI', async (t) => {
+  const questions = { type: 'questions', questions: [expense] };
+  const invalid = Response.json({ choices: [{ finish_reason: 'stop', message: { content: 'invalid JSON' } }] });
+  const output = [invalid, planResponse(questions)];
+  const upstream = t.mock.method(globalThis, 'fetch', async (_url: unknown, _init?: RequestInit) => output.shift()!);
+  const limit = t.mock.fn(allow.limit);
+  const response = await worker.fetch(post('plan', { action: 'discover' }, { 'X-Atoms-Plan-A2UI': '1.0' }), {
+    ...env, PLAN_RATE_LIMIT: { limit },
+  });
+  assert.equal(response.status, 200);
+  const messages = await response.json();
+  assert.deepEqual(messages[2].updateDataModel.value, questions);
+  assert.equal(upstream.mock.callCount(), 2);
+  assert.equal(limit.mock.callCount(), 1);
+  const [first, second] = upstream.mock.calls.map(({ arguments: [, init] }) => JSON.parse(init?.body as string));
+  assert.equal(second.model, first.model);
+  assert.deepEqual(second.messages[1], first.messages[1]);
+  assert.match(second.messages[0].content, /上次输出未通过格式校验/);
+  assert.match(second.messages[0].content, /只返回.*questions/);
+  assert.equal(second.messages[0].content.includes('invalid JSON'), false);
+});
+
+test('planning does not retry provider 502 or client cancellation', async (t) => {
+  const controller = new AbortController();
+  const unavailable = t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 502 }));
+  const response = await worker.fetch(post('plan', { action: 'discover' }), env);
+  assert.equal(response.status, 502);
+  assert.deepEqual(await response.json(), { code: 'upstream_unavailable', requestId: 'fixture' });
+  assert.equal(unavailable.mock.callCount(), 1);
+  unavailable.mock.restore();
+
+  const aborted = t.mock.method(globalThis, 'fetch', async () => {
+    controller.abort();
+    return planResponse(null);
+  });
+  const request = new Request(post('plan', { action: 'discover' }), { signal: controller.signal });
+  const canceled = await worker.fetch(request, env);
+  assert.equal(canceled.status, 408);
+  assert.deepEqual(await canceled.json(), { code: 'request_aborted', requestId: 'fixture' });
+  assert.equal(aborted.mock.callCount(), 1);
+});
+
+test('planning retry uses the remainder of the first attempt’s time budget', async (t) => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  const remainingMs = 10_000;
+  let started!: () => void;
+  const retryStarted = new Promise<void>((resolve) => { started = resolve; });
+  let attempts = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    if (++attempts === 1) {
+      t.mock.timers.tick(PLAN_REQUEST_TIMEOUT_MS - remainingMs);
+      return planResponse(null);
+    }
+    return new Response(new ReadableStream<Uint8Array>({
+      pull() { started(); return new Promise<void>(() => {}); },
+    }), { headers: { 'content-type': 'application/json' } });
+  });
+  const response = worker.fetch(post('plan', { action: 'discover' }), env);
+  const first = await Promise.race([response, retryStarted]);
+  assert.equal(first, undefined, 'invalid output should start the retry');
+  t.mock.timers.tick(remainingMs);
+  const timeout = await Promise.race([response, new Promise<void>((resolve) => setImmediate(resolve))]);
+  assert.equal(timeout?.status, 504);
+  assert.deepEqual(await timeout?.json(), { code: 'generation_timeout', requestId: 'fixture' });
+  assert.equal(attempts, 2);
 });
 
 test('A2UI-aware clients receive one versioned surface for the validated question or proposal', async (t) => {
@@ -128,10 +196,9 @@ test('legacy planning callers receive and can submit options with labels only', 
 test('discovery requires actionable questions for an app idea and accepts a fully specified proposal', async (t) => {
   const proposal = { type: 'plan', plan: scheme };
   const questions = { type: 'questions', questions: [expense] };
-  const output = [proposal, questions, proposal, proposal, proposal];
+  const output = [proposal, questions, proposal, proposal, proposal, proposal];
   const upstream = t.mock.method(globalThis, 'fetch', async (_url: unknown, _init?: RequestInit) => planResponse(output.shift()));
   const bare = { action: 'discover', prompt: '做一个费用分摊应用。' };
-  assert.equal((await worker.fetch(post('plan', bare), env)).status, 502);
   const discovered = await worker.fetch(post('plan', bare), env);
   assert.equal(discovered.status, 200);
   assert.deepEqual(await discovered.json(), questions);
@@ -144,7 +211,7 @@ test('discovery requires actionable questions for an app idea and accepts a full
   assert.equal((await worker.fetch(post('plan', { ...bare, prompt: '做一个费用分摊应用，不用先问我。' }), env)).status, 200);
   const systemPrompt = JSON.parse(upstream.mock.calls[0].arguments[1]?.body as string).messages[0].content;
   assert.match(systemPrompt, /本次必须返回 1–3 道澄清问题/);
-  assert.equal(upstream.mock.callCount(), 5);
+  assert.equal(upstream.mock.callCount(), 6);
 });
 
 test('follow-up clarification validates its proposal context and requires explained choices', async (t) => {
@@ -164,8 +231,10 @@ test('follow-up clarification validates its proposal context and requires explai
     assert.equal((await worker.fetch(post('plan', invalid), env)).status, 400);
   }
   assert.equal(upstream.mock.callCount(), 0);
-  assert.equal((await worker.fetch(post('plan', followUp), env)).status, 502);
-  assert.equal((await worker.fetch(post('plan', followUp), env)).status, 502);
+  const failed = await worker.fetch(post('plan', followUp), env);
+  assert.equal(failed.status, 502);
+  assert.deepEqual(await failed.json(), { code: 'invalid_output', requestId: 'fixture' });
+  assert.equal(upstream.mock.callCount(), 2);
   const response = await worker.fetch(post('plan', followUp), env);
   assert.equal(response.status, 200);
   assert.deepEqual(await response.json(), questions);
