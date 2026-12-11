@@ -554,6 +554,7 @@ export function useWorkspace() {
     editPlanAnswer: (answer: PlanAnswer, revision: PlanAnswersRevision) => editPlan({ answer, revision }),
     movePlanQuestion: (index: number, revision: PlanAnswersRevision) => editPlan({ index, revision }),
     submitPlanAnswers: (skipAll: boolean, revision: PlanAnswersRevision) => continuePlan({ skipAll, revision }),
+    clarifyPlan: (token: string) => continuePlan({ clarify: token }),
     revisePlan: (feedback: string, token: string) => continuePlan({ feedback, token }),
     retryPlan: () => plan?.request ? continuePlan({ retry: plan.request.id }) : Promise.resolve(),
     cloudState: projectId ? cloudStates.get(projectId) : undefined,

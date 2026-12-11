@@ -83,6 +83,8 @@ const zh = {
   planRetry: '重试计划',
   planStaleHint: '正式版本已更新。请按当前版本重新规划。',
   planRestart: '重新规划',
+  planClarificationHint: '先确认会影响实际交付的关键需求。选项下方说明会实现哪些功能。',
+  planClarify: '补问关键需求',
   candidateExpectedModel: '预定模型',
   planning_unavailable: '计划服务暂不可用。',
   race_unavailable: '当前需要两个可并行运行的模型才能赛马。',

@@ -1,5 +1,6 @@
 import {
   PlanAction, type PlanAnswer, type PlanProposal, type PlanQuestion, type PlanRequest, type PlanResult,
+  PLAN_OPTION_DESCRIPTIONS_HEADER, PLAN_OPTION_DESCRIPTIONS_VALUE,
   PLAN_REQUEST_LEASE_GRACE_MS, PLAN_REQUEST_MAX_BYTES, PLAN_REQUEST_TIMEOUT_MS, validatePlanResult,
 } from './planProtocol';
 
@@ -36,6 +37,7 @@ export function planRequest(draft: PlanDraft): PlanRequest {
   if (!request) throw new Error('plan_stale');
   const base = { requestId: request.id, action: request.action, prompt: draft.prompt, existingSummary: draft.existingSummary };
   if (request.action === PlanAction.Discover) return base;
+  if (request.action === PlanAction.Clarify) return { ...base, previousPlan: draft.proposal };
   return {
     ...base,
     questions: draft.questions.length ? draft.questions : undefined,
@@ -63,7 +65,10 @@ export async function fetchPlan(draft: PlanDraft, signal: AbortSignal): Promise<
     if (timeout.aborted || Date.now() >= deadline) throw new Error('generation_timeout');
   }
   const response = await fetch('/api/plan', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body, signal: transport,
+    method: 'POST', headers: {
+      'Content-Type': 'application/json',
+      [PLAN_OPTION_DESCRIPTIONS_HEADER]: PLAN_OPTION_DESCRIPTIONS_VALUE,
+    }, body, signal: transport,
   }).catch(() => {
     checkDeadline();
     throw new Error('stream_interrupted');
@@ -84,7 +89,9 @@ export function planBrief(draft: PlanDraft): string {
     const answer = draft.answers.find((entry) => entry.questionId === question.id);
     return {
       question: question.prompt,
-      selected: question.options.filter((option) => answer?.optionIds.includes(option.id)).map((option) => option.label),
+      // 旧草稿继续使用选项名，新选项一起传递用户确认过的交付边界。
+      selected: question.options.filter((option) => answer?.optionIds.includes(option.id)).map(({ label, description }) =>
+        description ? { label, description } : label),
       other: answer?.other,
       skipped: answer?.skipped,
     };

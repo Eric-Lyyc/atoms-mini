@@ -1,5 +1,6 @@
 export enum PlanAction {
   Discover = 'discover',
+  Clarify = 'clarify',
   Propose = 'propose',
 }
 
@@ -17,15 +18,18 @@ export const MAX_GENERATION_REQUEST_BYTES = 192 * 1024;
 export const MAX_GENERATION_SOURCE_BYTES = 96 * 1024;
 // 上限覆盖所有合法字段的 JSON 转义，并为构建时再次转义方案与已有 HTML 留出预算。
 export const MAX_PLAN_GENERATION_REQUEST_BYTES = 1024 * 1024;
-export const PLAN_REQUEST_MAX_BYTES = 96 * 1024;
+export const PLAN_REQUEST_MAX_BYTES = 112 * 1024;
 export const PLAN_OUTPUT_MAX_BYTES = 32 * 1024;
 export const PLAN_REQUEST_TIMEOUT_MS = 120_000;
 export const PLAN_REQUEST_LEASE_GRACE_MS = 5_000;
 export const PLAN_MAX_PROMPT_LENGTH = 4_000;
-export const PLAN_BRIEF_MAX_LENGTH = 56 * 1024;
+export const PLAN_BRIEF_MAX_LENGTH = 68 * 1024;
 export const PLAN_MAX_FEEDBACK_LENGTH = 1_000;
 export const PLAN_MAX_OTHER_LENGTH = 300;
 export const PLAN_MAX_SUMMARY_LENGTH = 1_500;
+export const PLAN_MAX_OPTION_DESCRIPTION_LENGTH = 100;
+export const PLAN_OPTION_DESCRIPTIONS_HEADER = 'X-Atoms-Plan-Options';
+export const PLAN_OPTION_DESCRIPTIONS_VALUE = 'descriptions';
 
 const MAX_QUESTIONS = 3;
 const MIN_OPTIONS = 2;
@@ -42,7 +46,7 @@ export interface PlanQuestion {
   id: string;
   prompt: string;
   kind: PlanQuestionKind;
-  options: { id: string; label: string }[];
+  options: { id: string; label: string; description?: string }[];
 }
 
 export interface PlanAnswer {
@@ -88,7 +92,8 @@ function validId(value: unknown): value is string {
 }
 
 function validOption(value: unknown): value is PlanQuestion['options'][number] {
-  return recordWithKeys(value, ['id', 'label']) && validId(value.id) && text(value.label, MAX_OPTION_LENGTH);
+  return recordWithKeys(value, ['id', 'label', 'description']) && validId(value.id) && text(value.label, MAX_OPTION_LENGTH) &&
+    (value.description === undefined || text(value.description, PLAN_MAX_OPTION_DESCRIPTION_LENGTH));
 }
 
 function distinct<T>(items: T[]): boolean {
@@ -139,7 +144,8 @@ export function validatePlanProposal(value: unknown): value is PlanProposal {
 }
 
 export function validatePlanResult(value: unknown, action?: PlanAction): PlanResult | undefined {
-  if (recordWithKeys(value, ['type', 'plan']) && value.type === PlanResultKind.Plan && validatePlanProposal(value.plan)) {
+  if (action !== PlanAction.Clarify && recordWithKeys(value, ['type', 'plan']) &&
+      value.type === PlanResultKind.Plan && validatePlanProposal(value.plan)) {
     return { type: PlanResultKind.Plan, plan: value.plan };
   }
   if (action !== PlanAction.Propose && recordWithKeys(value, ['type', 'questions']) &&
