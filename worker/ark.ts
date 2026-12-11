@@ -122,7 +122,7 @@ function asGenerationError(error: unknown, fallback: ErrorCode): GenerationError
   return error instanceof GenerationError ? error : new GenerationError(fallback, 502);
 }
 
-function connectLifetime(requestSignal: AbortSignal) {
+function connectLifetime(requestSignal: AbortSignal, timeoutMs: number) {
   const controller = new AbortController();
   const abortClient = () => controller.abort(new GenerationError(ErrorCode.RequestAborted, 408));
   if (requestSignal.aborted) abortClient();
@@ -130,7 +130,7 @@ function connectLifetime(requestSignal: AbortSignal) {
   // 上游等待、生成和流结束都共用这段预算。
   const timer = setTimeout(() => {
     controller.abort(new GenerationError(ErrorCode.GenerationTimeout, 504));
-  }, ARK_TIMEOUT_MS);
+  }, timeoutMs);
   return {
     signal: controller.signal,
     abortClient,
@@ -248,6 +248,7 @@ type ArkRequest<T> = {
   payload: object;
   accepts: 'application/json' | 'text/event-stream';
   operation: 'planning' | 'generation';
+  deadline?: number;
   consume: (response: Response, lifetime: ReturnType<typeof connectLifetime>, startedAt: number) => T | Promise<T>;
 };
 
@@ -256,7 +257,11 @@ export async function requestArk<T>(
   request: Request, requestId: string, key: string, options: ArkRequest<T>,
 ): Promise<T> {
   const startedAt = Date.now();
-  const lifetime = connectLifetime(request.signal);
+  // 计划重试沿用原请求的截止时间，等待和读响应都计入同一预算。
+  const timeoutMs = options.deadline === undefined ? ARK_TIMEOUT_MS : options.deadline - startedAt;
+  if (request.signal.aborted) throw new GenerationError(ErrorCode.RequestAborted, 408, requestId);
+  if (timeoutMs <= 0) throw new GenerationError(ErrorCode.GenerationTimeout, 504, requestId);
+  const lifetime = connectLifetime(request.signal, timeoutMs);
   let upstreamStatus: number | undefined;
   let upstreamErrorCode: typeof ACCOUNT_OVERDUE | undefined;
   try {

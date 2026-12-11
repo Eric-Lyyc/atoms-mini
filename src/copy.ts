@@ -81,6 +81,7 @@ const zh = {
   planBuilding: '正在构建已批准的方案',
   planBuilt: '已按此方案完成构建',
   planInterrupted: '上一次计划请求已中断，可以继续重试。',
+  planInvalidOutput: '模型未返回有效的计划内容。原需求已保留，可以重试计划。',
   planRetry: '重试计划',
   planStaleHint: '正式版本已更新。请按当前版本重新规划。',
   planRestart: '重新规划',

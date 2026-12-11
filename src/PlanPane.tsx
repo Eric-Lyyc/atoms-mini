@@ -3,6 +3,7 @@ import { A2uiSurface, createComponentImplementation, useA2uiSurface, type ReactC
 import { Catalog, DynamicValueSchema, MessageProcessor, type ActionListener, type SurfaceModel } from '@a2ui/web_core/v1_0';
 import { ArrowRight, Check, ClipboardList } from 'lucide-react';
 import { z } from 'zod';
+import { ErrorCode } from '../worker/protocol';
 import { errorText, t } from './copy';
 import {
   PLAN_A2UI_CATALOG, PLAN_A2UI_ROOT, PLAN_A2UI_SURFACE, PLAN_A2UI_VERSION, PLAN_MAX_FEEDBACK_LENGTH,
@@ -288,7 +289,8 @@ export function PlanPane({ state, plan }: PlanSurfaceState) {
         {plan.phase === PlanPhase.Request && !interrupted &&
           <div className="plan-message" role="status"><i className="spinner"/>{leased && !state.busy ? t('planLeaseWaiting') : t('planWorking')}</div>}
         {needsRetry && <div className="plan-message" role="status">
-          <span>{plan.error ? errorText(plan.error) : t('planInterrupted')}</span>
+          <span>{plan.error === ErrorCode.InvalidOutput ? t('planInvalidOutput')
+            : plan.error ? errorText(plan.error) : t('planInterrupted')}</span>
           <button type="button" className="button soft" disabled={state.busy || !planningAvailable}
             onClick={() => void state.retryPlan()}>{t('planRetry')}</button>
         </div>}

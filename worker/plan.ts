@@ -1,6 +1,6 @@
 import {
   PLAN_MAX_FEEDBACK_LENGTH, PLAN_MAX_PROMPT_LENGTH, PLAN_MAX_SUMMARY_LENGTH, PLAN_OUTPUT_MAX_BYTES, PLAN_REQUEST_MAX_BYTES,
-  PLAN_OPTION_DESCRIPTIONS_HEADER, PLAN_OPTION_DESCRIPTIONS_VALUE,
+  PLAN_OPTION_DESCRIPTIONS_HEADER, PLAN_OPTION_DESCRIPTIONS_VALUE, PLAN_REQUEST_TIMEOUT_MS,
   PlanAction, PlanResultKind, type PlanRequest, type PlanResult, validatePlanAnswers, validatePlanProposal, validatePlanQuestions, validatePlanResult,
 } from '../src/planProtocol';
 import { requestArk } from './ark';
@@ -99,12 +99,16 @@ function checkedPlanResponse(response: unknown, action: PlanAction, questionsReq
   return result;
 }
 
-export function generatePlan(request: Request, input: PlanRequest, model: string, key: string): Promise<PlanResult> {
+export async function generatePlan(request: Request, input: PlanRequest, model: string, key: string): Promise<PlanResult> {
   const { requestId, action, prompt, existingSummary, questions, answers, previousPlan, feedback } = input;
   const questionsRequired = requiresQuestions(input);
-  return requestArk(request, requestId, key, {
+  const deadline = Date.now() + PLAN_REQUEST_TIMEOUT_MS;
+  const userMessage = JSON.stringify({ action, prompt, existingSummary, questions, answers, previousPlan, feedback });
+  const systemMessage = questionsRequired ? PLAN_FORMAT + '\n本次必须返回 1–3 道澄清问题，不能直接给方案。' : PLAN_FORMAT;
+  const attempt = (instruction: string) => requestArk(request, requestId, key, {
     accepts: 'application/json',
     operation: 'planning',
+    deadline,
     payload: {
       model,
       stream: false,
@@ -112,8 +116,8 @@ export function generatePlan(request: Request, input: PlanRequest, model: string
       max_completion_tokens: 2_048,
       response_format: { type: 'json_object' },
       messages: [
-        { role: 'system', content: questionsRequired ? PLAN_FORMAT + '\n本次必须返回 1–3 道澄清问题，不能直接给方案。' : PLAN_FORMAT },
-        { role: 'user', content: JSON.stringify({ action, prompt, existingSummary, questions, answers, previousPlan, feedback }) },
+        { role: 'system', content: instruction },
+        { role: 'user', content: userMessage },
       ],
     },
     async consume(response, lifetime) {
@@ -128,18 +132,29 @@ export function generatePlan(request: Request, input: PlanRequest, model: string
           }
           throw new GenerationError(ErrorCode.InvalidOutput, 502);
         }
-        const result = checkedPlanResponse(output, action, questionsRequired);
-        // 已打开的旧客户端按固定字段校验，只有显式声明支持的客户端接收选项说明。
-        if (result.type === PlanResultKind.Questions &&
-            request.headers.get(PLAN_OPTION_DESCRIPTIONS_HEADER) !== PLAN_OPTION_DESCRIPTIONS_VALUE) {
-          return { ...result, questions: result.questions.map((question) => ({
-            ...question, options: question.options.map(({ id, label }) => ({ id, label })),
-          })) };
-        }
-        return result;
+        return checkedPlanResponse(output, action, questionsRequired);
       } finally {
         lifetime.release();
       }
     },
   });
+  let result: PlanResult;
+  try {
+    result = await attempt(systemMessage);
+  } catch (failure) {
+    if (!(failure instanceof GenerationError) || failure.code !== ErrorCode.InvalidOutput) throw failure;
+    // 仅重试模型输出格式错误，原始需求与阶段保持一致，不回传失败内容。
+    const expected = questionsRequired ? '只返回 type 为 questions 的对象，每个选项都须有 description。'
+      : action === PlanAction.Propose ? '只返回 type 为 plan 的对象，三组条目都须非空。'
+        : '选择 questions 或 plan 中的一种结构，澄清选项都须有 description。';
+    result = await attempt(`${systemMessage}\n上次输出未通过格式校验。请严格使用上面的 JSON 示例，只写对应字段。${expected}`);
+  }
+  // 已打开的旧客户端按固定字段校验，只有显式声明支持的客户端接收选项说明。
+  if (result.type === PlanResultKind.Questions &&
+      request.headers.get(PLAN_OPTION_DESCRIPTIONS_HEADER) !== PLAN_OPTION_DESCRIPTIONS_VALUE) {
+    return { ...result, questions: result.questions.map((question) => ({
+      ...question, options: question.options.map(({ id, label }) => ({ id, label })),
+    })) };
+  }
+  return result;
 }
