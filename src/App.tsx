@@ -490,7 +490,7 @@ function StagePane({ state, project, viewing, onViewing }: { state: Workspace; p
           {item.id === project.currentId ? <span className="small-tag">{t('versionCurrent')}</span> : item.restoredFrom && <span className="small-tag">{t('versionRestored')}</span>}
           <ArrowUpRight size={15}/>
         </button>)}
-      </div> : version ? <div className={'app-window' + (narrow ? ' narrow' : '')}>
+      </div> : version ? <div className={'app-window workspace-preview' + (narrow ? ' narrow' : '')}>
         <div className="window-top"><span className="window-dots" aria-hidden="true"><i/><i/><i/></span><strong>{version.artifact.title}</strong><span className="small-tag">{historic ? t('versionPreview') : project.kind === ProjectKind.Replay ? t('replay') : t('loadedVersion')}</span></div>
         {historic ? <>
           <div className="history-bar"><span>{t('previewOnly')}</span><button type="button" className="button primary" disabled={state.busy || historic.id === project.currentId} onClick={() => void state.restore(historic)}>{t('restore')}</button></div>

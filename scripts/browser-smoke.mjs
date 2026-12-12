@@ -128,6 +128,43 @@ try {
   const mainProject = new URL(page.url()).hash;
   await addTask('保留业务数据');
 
+  await page.setViewportSize({ width: 2560, height: 1440 });
+  const preview = await page.locator('.workspace-preview .preview-frame').evaluate((frame) => {
+    const canvas = frame.closest('.canvas');
+    const rect = frame.getBoundingClientRect();
+    return { height: rect.height, gap: canvas.getBoundingClientRect().bottom - rect.bottom,
+      expectedGap: parseFloat(getComputedStyle(canvas).paddingBottom) + 1 };
+  });
+  assert.ok(preview.height > 1100);
+  assert.ok(Math.abs(preview.gap - preview.expectedGap) < 2);
+  await page.setViewportSize({ width: 1280, height: 850 });
+
+  const workId = 'ad4a4adf-ab04-4ec2-b4e0-83d08facc770';
+  const publicationPath = '**/api/workspace/projects/' + mainProject.split('/')[1] + '/publication';
+  let publicationWrites = 0;
+  await page.route(publicationPath, async (route) => {
+    assert.match(route.request().headers().authorization, /^Bearer /);
+    if (route.request().method() === 'PUT') {
+      publicationWrites++;
+      assert.equal(route.request().postDataJSON().title, '第一版任务板');
+    }
+    await route.fulfill({ json: { id: publicationWrites ? workId : null } });
+  });
+  await click('发布');
+  await click('确认发布');
+  const workLink = page.getByRole('textbox', { name: '作品链接' });
+  await workLink.waitFor();
+  const href = await workLink.inputValue();
+  assert.equal(new URL(href).pathname, '/p/' + workId);
+  await click('返回正式预览');
+  await page.reload();
+  await click('已发布');
+  assert.equal(await workLink.inputValue(), href);
+  assert.equal(await page.getByRole('link', { name: '打开作品' }).getAttribute('href'), href);
+  assert.equal(await page.getByRole('button', { name: '确认发布' }).count(), 0);
+  await click('返回正式预览');
+  assert.equal(publicationWrites, 1);
+
   turn = 1;
   await send('换成深色主题', '发送修改');
   await sandbox().getByRole('heading', { name: '深色任务板' }).waitFor();

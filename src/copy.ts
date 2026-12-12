@@ -28,6 +28,7 @@ const zh = {
   cloudSaveFailed: '云备份暂未完成，内容仍保存在本机。',
   cloudConflictHint: '本机与云端都有更新。可将本机内容保留为副本，再恢复已备份版本。',
   publish: '发布',
+  published: '已发布',
   publishTitle: '发布当前作品',
   publishScope: '拥有链接的人可以查看此作品的页面、源码及当前业务数据。',
   publishConfirm: '确认发布',

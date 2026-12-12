@@ -1,4 +1,4 @@
-import type { WorkspaceProject, WorkspaceProjectList, WorkspaceRevision } from './cloudProtocol';
+import { UUID_PATTERN, type WorkSnapshot, type WorkspaceProject, type WorkspaceProjectList, type WorkspaceRevision } from './cloudProtocol';
 import {
   applyCloudProject, confirmCloudWrite, confirmProjectDeletion, deleteLocalProject, isProjectDeleted,
   listPendingProjectDeletions, listProjectIds, localCloudState, onProjectChange, onProjectDeletion,
@@ -91,6 +91,14 @@ async function privateRequest<T>(
   const headers = new Headers({ Authorization: 'Bearer ' + await workspaceIdentity() });
   if (body !== undefined) headers.set('Content-Type', 'application/json');
   return cloudJson<T>(path, { headers, method, body }, signal);
+}
+
+export async function projectPublication(id: string, signal: AbortSignal, snapshot?: WorkSnapshot): Promise<string | null> {
+  const result = await privateRequest<{ id: string | null }>(workspacePath + '/' + id + '/publication', signal,
+    snapshot ? 'PUT' : 'GET', snapshot && JSON.stringify(snapshot));
+  if (!snapshot && result.id === null) return null;
+  if (typeof result.id === 'string' && UUID_PATTERN.test(result.id)) return result.id;
+  throw new CloudRequestError(CloudErrorCode.Unavailable);
 }
 
 async function remoteProject(id: string, signal: AbortSignal): Promise<WorkspaceProject | undefined> {

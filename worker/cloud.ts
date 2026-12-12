@@ -99,13 +99,17 @@ function checkWrite(request: Request, url: URL, enabled: string | undefined): vo
 async function workspaceName(request: Request): Promise<string> {
   const match = credentialPattern.exec(request.headers.get('Authorization') ?? '');
   if (!match) throw new GenerationError(ErrorCode.InvalidWorkspaceCredential, 401);
-  const bytes = new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(match[1])));
-  return Array.from(bytes, (value) => value.toString(16).padStart(2, '0')).join('');
+  return hashHex(match[1]);
+}
+
+async function hashHex(value: string): Promise<string> {
+  const bytes = new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(value)));
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
 function objectRequest(namespace: ObjectNamespace, name: string, request: Request): Promise<Response> {
   const headers = new Headers();
-  for (const name of ['Content-Type', 'Content-Length', 'Idempotency-Key']) {
+  for (const name of ['Content-Type', 'Content-Length']) {
     const value = request.headers.get(name);
     if (value !== null) headers.set(name, value);
   }
@@ -117,6 +121,27 @@ function methodNotAllowed(allow: string): Response {
   return jsonError(new GenerationError(ErrorCode.MethodNotAllowed, 405), { Allow: allow });
 }
 
+async function projectPublication(request: Request, url: URL, env: CloudEnv, projectId: string, ip: string): Promise<Response> {
+  if (request.method !== 'GET' && request.method !== 'PUT') return methodNotAllowed('GET, PUT');
+  const scope = await workspaceName(request);
+  if (!env.PUBLISHED_WORKS) throw new GenerationError(ErrorCode.ServiceUnavailable, 503);
+  // 同一匿名工作区的同一项目始终路由到一个作品对象，公开 UUID 不包含项目 ID 或凭证。
+  const hex = await hashHex(`${scope}:publication:${projectId}`);
+  // 以摘要的前 128 位生成自定义 UUID v8，沿用现有公开链接格式。
+  const variant = ((Number.parseInt(hex[16], 16) & 3) | 8).toString(16);
+  const id = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-8${hex.slice(13, 16)}-${variant}${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+  if (request.method === 'GET') {
+    const status = await objectRequest(env.PUBLISHED_WORKS, id, new Request(request, { method: 'HEAD' }));
+    if (status.status === 404) return ok({ id: null });
+    return status.ok ? ok({ id }) : status;
+  }
+  checkWrite(request, url, env.PUBLISHING_ENABLED);
+  if (!env.PUBLISH_WRITE_RATE_LIMIT) throw new GenerationError(ErrorCode.ServiceUnavailable, 503);
+  await limited(env.PUBLISH_WRITE_RATE_LIMIT, ip);
+  const result = await objectRequest(env.PUBLISHED_WORKS, id, request);
+  return result.ok ? ok({ id }, result.status) : result;
+}
+
 export function cloudRequest(request: Request, url: URL, env: CloudEnv): Promise<Response> | undefined {
   const path = url.pathname;
   const method = request.method;
@@ -124,7 +149,9 @@ export function cloudRequest(request: Request, url: URL, env: CloudEnv): Promise
   if (path === workspaceRoot || path.startsWith(workspaceRoot + '/')) {
     return callCloud(async () => {
       const list = path === workspaceRoot;
-      if (!list && !uuid(path.slice(workspaceRoot.length + 1))) return invalidRequest(404);
+      const [projectId, subpath, ...rest] = path.slice(workspaceRoot.length + 1).split('/');
+      if (!list && (!uuid(projectId) || rest.length || (subpath !== undefined && subpath !== 'publication'))) return invalidRequest(404);
+      if (subpath === 'publication') return projectPublication(request, url, env, projectId, ip);
       if (method !== 'GET' && (list || (method !== 'PUT' && method !== 'DELETE'))) {
         return methodNotAllowed(list ? 'GET' : 'GET, PUT, DELETE');
       }
@@ -143,15 +170,9 @@ export function cloudRequest(request: Request, url: URL, env: CloudEnv): Promise
   }
   if (path === worksRoot || path.startsWith(worksRoot + '/')) {
     return callCloud(async () => {
-      const create = path === worksRoot;
-      const id = create ? request.headers.get('Idempotency-Key') : path.slice(worksRoot.length + 1);
-      if (method !== (create ? 'POST' : 'GET')) return methodNotAllowed(create ? 'POST' : 'GET');
-      if (!uuid(id)) return invalidRequest(create ? 400 : 404);
-      if (create) {
-        checkWrite(request, url, env.PUBLISHING_ENABLED);
-        if (!env.PUBLISH_WRITE_RATE_LIMIT) throw new GenerationError(ErrorCode.ServiceUnavailable, 503);
-        await limited(env.PUBLISH_WRITE_RATE_LIMIT, ip);
-      } else if (env.PUBLISHED_WORKS_BLOCKED_IDS?.split(',').some((blocked) => blocked.trim() === id)) {
+      const id = path.slice(worksRoot.length + 1);
+      if (method !== 'GET') return methodNotAllowed('GET');
+      if (!uuid(id) || env.PUBLISHED_WORKS_BLOCKED_IDS?.split(',').some((blocked) => blocked.trim() === id)) {
         return invalidRequest(404);
       }
       if (!env.PUBLISHED_WORKS) throw new GenerationError(ErrorCode.ServiceUnavailable, 503);
@@ -270,15 +291,18 @@ export class PublishedWork {
         const snapshot = await storage.get<WorkSnapshot>(workKey);
         return snapshot ? ok(snapshot) : invalidRequest(404);
       }
+      if (request.method === 'HEAD') {
+        return new Response(null, { status: await storage.get(workKey) ? 200 : 404 });
+      }
+      if (request.method !== 'PUT') return methodNotAllowed('GET, HEAD, PUT');
       const snapshot = workSnapshot(await readRequestJson(request, PUBLISH_REQUEST_LIMIT));
-      const success = await storage.transaction(async (transaction) => {
-        const stored = await transaction.get<WorkSnapshot>(workKey);
-        if (stored) return JSON.stringify(stored) === JSON.stringify(snapshot);
+      const created = await storage.transaction(async (transaction) => {
+        // 首次快照在一个事务内提交，重试和并发确认均返回同一个已保存作品。
+        if (await transaction.get(workKey)) return false;
         await transaction.put(workKey, snapshot);
         return true;
       });
-      return success ? ok({ id: request.headers.get('Idempotency-Key') }, 201) :
-        jsonError(new GenerationError(ErrorCode.PublishIdempotencyConflict, 409));
+      return new Response(null, { status: created ? 201 : 200 });
     });
   }
 }
