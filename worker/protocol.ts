@@ -46,7 +46,6 @@ export enum ErrorCode {
   InvalidWorkspaceCredential = 'invalid_workspace_credential',
   WorkspaceRevisionConflict = 'workspace_revision_conflict',
   WorkspaceProjectDeleted = 'workspace_project_deleted',
-  PublishIdempotencyConflict = 'publish_idempotency_conflict',
   WritesDisabled = 'writes_disabled',
 }
 

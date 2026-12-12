@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { ArrowUpRight, Check, Copy, Globe2 } from 'lucide-react';
-import { cloudJson, CloudErrorCode, CloudRequestError } from './cloudWorkspace';
-import { UUID_PATTERN, type WorkSnapshot } from './cloudProtocol';
+import { CloudErrorCode, CloudRequestError, projectPublication } from './cloudWorkspace';
+import type { WorkSnapshot } from './cloudProtocol';
 import { t } from './copy';
 import { readProject, RunStatus } from './storage';
 
@@ -11,69 +11,77 @@ interface PublishProps {
   onError: (message: string) => void;
 }
 
-type Publication = { id: string; snapshot: WorkSnapshot };
-
 export function PublishButton({ projectId, eligible, onError }: PublishProps) {
-  const [publication, setPublication] = useState<Publication>();
-  const [link, setLink] = useState('');
+  const [snapshot, setSnapshot] = useState<WorkSnapshot>();
+  const [publishedId, setPublishedId] = useState<string>();
+  const [showDialog, setShowDialog] = useState(false);
   const [error, setError] = useState('');
   const [copied, setCopied] = useState(false);
   const [saving, setSaving] = useState(false);
   const pending = useRef<AbortController | null>(null);
-  const capturing = useRef(false);
-  const disposed = useRef(false);
+  const opening = useRef<AbortController | null>(null);
   const dialog = useRef<HTMLDialogElement>(null);
+  const link = publishedId ? new URL('/p/' + publishedId, location.origin).href : '';
 
   useEffect(() => {
-    disposed.current = false;
+    const request = new AbortController();
+    void projectPublication(projectId, request.signal).then((id) => {
+      if (id && !request.signal.aborted) setPublishedId(id);
+    }).catch(() => undefined);
     return () => {
-      disposed.current = true;
+      request.abort();
+      opening.current?.abort();
       pending.current?.abort();
     };
-  }, []);
+  }, [projectId]);
 
   useEffect(() => {
-    if (publication) dialog.current?.showModal();
-  }, [publication]);
+    if (showDialog) dialog.current?.showModal();
+  }, [showDialog]);
 
   async function open(): Promise<void> {
-    if (!eligible || capturing.current) return;
-    capturing.current = true;
+    if ((!eligible && !link) || opening.current) return;
+    setCopied(false);
+    setError('');
+    if (link) {
+      setShowDialog(true);
+      return;
+    }
+    const request = new AbortController();
+    opening.current = request;
     try {
+      // 另一个标签页可能刚完成发布，展示确认前再读取一次当前项目的链接。
+      const id = await projectPublication(projectId, request.signal);
+      if (request.signal.aborted) return;
+      if (id) {
+        setPublishedId(id);
+        setShowDialog(true);
+        return;
+      }
       // 从同一份已提交记录冻结版本和业务数据，确认后编辑不会改变待发布内容。
       const project = await readProject(projectId);
       const current = project.versions.find((version) => version.id === project.currentId);
       const status = project.runs.at(-1)?.status;
       if (!current || status === RunStatus.Running || status === RunStatus.Comparing) throw new Error();
-      if (disposed.current) return;
-      setLink('');
-      setCopied(false);
-      setError('');
-      setPublication({
-        id: crypto.randomUUID(),
-        snapshot: { title: current.artifact.title, html: current.artifact.html, data: project.data },
-      });
+      if (request.signal.aborted) return;
+      setSnapshot({ title: current.artifact.title, html: current.artifact.html, data: project.data });
+      setShowDialog(true);
     } catch {
-      if (!disposed.current) onError(t('publishUnavailable'));
+      if (!request.signal.aborted) onError(t('publishUnavailable'));
     } finally {
-      capturing.current = false;
+      opening.current = null;
     }
   }
 
   async function publish(): Promise<void> {
-    if (!publication || pending.current) return;
+    if (!snapshot || publishedId || pending.current) return;
     const request = new AbortController();
     pending.current = request;
     setSaving(true);
     setError('');
     try {
-      const { id } = await cloudJson<{ id: string }>('/api/works', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Idempotency-Key': publication.id },
-        body: JSON.stringify(publication.snapshot),
-      }, request.signal);
-      if (id !== publication.id || !UUID_PATTERN.test(id)) throw new Error();
-      if (!request.signal.aborted) setLink(new URL('/p/' + id, location.origin).href);
+      const id = await projectPublication(projectId, request.signal, snapshot);
+      if (id && !request.signal.aborted) setPublishedId(id);
     } catch (failure) {
       if (request.signal.aborted) return;
       const code = failure instanceof CloudRequestError ? failure.code : null;
@@ -97,14 +105,15 @@ export function PublishButton({ projectId, eligible, onError }: PublishProps) {
 
   function close(): void {
     if (pending.current) return;
-    setPublication(undefined);
+    setSnapshot(undefined);
+    setShowDialog(false);
   }
 
   return <>
-    <button type="button" className="button primary publish-button" disabled={!eligible} onClick={() => void open()}>
-      <Globe2 size={15}/>{t('publish')}
+    <button type="button" className={`button ${link ? 'soft' : 'primary'} publish-button`} disabled={!link && !eligible} onClick={() => void open()}>
+      {link ? <Check size={15}/> : <Globe2 size={15}/>} {link ? t('published') : t('publish')}
     </button>
-    {publication && <dialog ref={dialog} className="publish-dialog" aria-labelledby="publish-title" onCancel={(event) => {
+    {showDialog && <dialog ref={dialog} className="publish-dialog" aria-labelledby="publish-title" onCancel={(event) => {
       event.preventDefault();
       close();
     }}>
@@ -113,7 +122,7 @@ export function PublishButton({ projectId, eligible, onError }: PublishProps) {
         <h2 id="publish-title">{link ? t('publishDone') : t('publishTitle')}</h2>
         {link ? <input className="publish-link" aria-label={t('publishLink')} readOnly value={link}
           onFocus={(event) => event.currentTarget.select()}/>
-          : <><strong className="publish-work-title">{publication.snapshot.title}</strong><p>{t('publishScope')}</p></>}
+          : <><strong className="publish-work-title">{snapshot?.title}</strong><p>{t('publishScope')}</p></>}
         {error && <div className="error" role="alert">{error}</div>}
         <div className="publish-actions">
           <button type="button" className="button soft" disabled={saving} onClick={close}>{link ? t('back') : t('cancel')}</button>

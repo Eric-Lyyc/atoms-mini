@@ -2,12 +2,14 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import worker, { PublishedWork, WorkspaceStore } from './index';
 import type { ObjectStorage } from './cloud';
+import { UUID_PATTERN } from '../src/cloudProtocol';
 import { ComposerMode, ProjectKind } from '../src/types';
 
 const origin = 'https://atoms-mini.example';
 const allow = { limit: async () => ({ success: true }) };
 const id = 'ad4a4adf-ab04-4ec2-b4e0-83d08facc770';
 const credential = () => Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('base64url');
+const publicationPath = `${origin}/api/workspace/projects/${id}/publication`;
 
 test('cloud routes have isolated write switches and do not depend on the model key', async () => {
   const response = await worker.fetch(new Request(`${origin}/api/workspace/projects/${id}`, {
@@ -24,9 +26,9 @@ test('cloud routes have isolated write switches and do not depend on the model k
   assert.equal(response.status, 503);
   assert.equal((await response.json()).code, 'writes_disabled');
 
-  const publication = await worker.fetch(new Request(`${origin}/api/works`, {
-    method: 'POST',
-    headers: { Origin: origin, 'Content-Type': 'application/json', 'Idempotency-Key': id },
+  const publication = await worker.fetch(new Request(publicationPath, {
+    method: 'PUT',
+    headers: { Origin: origin, 'Content-Type': 'application/json', Authorization: 'Bearer ' + credential() },
     body: JSON.stringify({ title: '作品', html: '<!doctype html><main>发布</main>', data: null }),
   }), { PUBLISHING_ENABLED: 'true', PUBLISH_WRITE_RATE_LIMIT: allow });
   assert.equal(publication.status, 503);
@@ -109,7 +111,7 @@ test('workspace Cas retains latest project, accepts retries and isolates anonymo
   assert.equal((await worker.fetch(new Request(base), env)).status, 401);
 });
 
-test('published work remains immutable and readable without a workspace credential', async () => {
+test('a project reuses its first publication across concurrent writes and authenticated lookups', async () => {
   const env = {
     PUBLISHING_ENABLED: 'true',
     PUBLISHED_WORKS: namespace((state) => new PublishedWork(state)),
@@ -117,25 +119,42 @@ test('published work remains immutable and readable without a workspace credenti
   };
   const work = { title: '作品', html: '<!doctype html><main>分享内容</main>', data: { shared: 1 } };
   const base = origin + '/api/works';
-  const post = (value: unknown, key = id, site = origin) => worker.fetch(new Request(base, {
-    method: 'POST',
-    headers: { Origin: site, 'Content-Type': 'application/json', 'Idempotency-Key': key },
+  const auth = { Authorization: 'Bearer ' + credential() };
+  const put = (value: unknown, site = origin) => worker.fetch(new Request(publicationPath, {
+    method: 'PUT',
+    headers: { ...auth, Origin: site, 'Content-Type': 'application/json' },
     body: JSON.stringify(value),
   }), env);
-  assert.equal((await post({ ...work, project: 'private only' })).status, 400);
-  assert.equal((await post(work, id, 'https://unrelated.example')).status, 403);
-  const created = await post(work);
-  assert.equal(created.status, 201);
-  assert.deepEqual(await created.json(), { id });
-  assert.deepEqual(await (await post(work)).json(), { id });
-  assert.equal((await post({ ...work, data: { shared: 2 } })).status, 409);
-  assert.equal((await post({ ...work, data: 'x'.repeat(64 * 1024) }, crypto.randomUUID())).status, 413);
-  const incoming = new Request(base + '/' + id);
+  const get = (headers: HeadersInit, publishing = 'true') => worker.fetch(new Request(publicationPath, { headers }), {
+    ...env, PUBLISHING_ENABLED: publishing,
+  });
+  assert.equal((await get({})).status, 401);
+  assert.deepEqual(await (await get(auth)).json(), { id: null });
+  assert.equal((await put({ ...work, project: 'private only' })).status, 400);
+  assert.equal((await put(work, 'https://unrelated.example')).status, 403);
+  assert.equal((await put({ ...work, data: 'x'.repeat(64 * 1024) })).status, 413);
+  const writes = await Promise.all([put(work), put(work)]);
+  assert.deepEqual(writes.map(({ status }) => status).sort(), [200, 201]);
+  const [first, second] = await Promise.all(writes.map((response) => response.json()));
+  assert.match(first.id, UUID_PATTERN);
+  assert.notEqual(first.id, id);
+  assert.deepEqual(second, first);
+  assert.deepEqual(await (await get(auth, 'false')).json(), first);
+  assert.deepEqual(await (await get({ Authorization: 'Bearer ' + credential() })).json(), { id: null });
+  const changed = await put({ ...work, data: { shared: 2 } });
+  assert.equal(changed.status, 200);
+  assert.deepEqual(await changed.json(), first);
+  const incoming = new Request(base + '/' + first.id);
   const published = await worker.fetch(incoming, { ...env, PUBLISHING_ENABLED: 'false' });
   assert.match(published.headers.get('Content-Type') ?? '', /^application\/json/);
   assert.equal(published.headers.get('Cache-Control'), 'no-store');
   assert.deepEqual(await published.json(), work);
-  assert.equal((await worker.fetch(incoming, { ...env, PUBLISHED_WORKS_BLOCKED_IDS: id })).status, 404);
+  assert.equal((await worker.fetch(incoming, { ...env, PUBLISHED_WORKS_BLOCKED_IDS: first.id })).status, 404);
+  const oldWriter = await worker.fetch(new Request(base, { method: 'POST' }), env);
+  assert.equal(oldWriter.status, 405);
+  const legacy = env.PUBLISHED_WORKS.get(env.PUBLISHED_WORKS.idFromName(id));
+  await legacy.fetch(new Request(base, { method: 'PUT', body: JSON.stringify(work) }));
+  assert.deepEqual(await (await worker.fetch(new Request(base + '/' + id), env)).json(), work);
 });
 
 test('workspace IP write limit is independent of per-workspace and publishing limits', async (t) => {
@@ -157,9 +176,9 @@ test('workspace IP write limit is independent of per-workspace and publishing li
   assert.equal(scope.mock.callCount(), 0);
   assert.equal(response.status, 429);
   assert.equal(response.headers.get('Retry-After'), '60');
-  const publish = await worker.fetch(new Request(origin + '/api/works', {
-    method: 'POST',
-    headers: { Origin: origin, 'Content-Type': 'application/json', 'Idempotency-Key': id },
+  const publish = await worker.fetch(new Request(publicationPath, {
+    method: 'PUT',
+    headers: { Origin: origin, 'Content-Type': 'application/json', Authorization: 'Bearer ' + credential() },
     body: JSON.stringify({ title: '作品', html: '<!doctype html><main>发布</main>', data: null }),
   }), env);
   assert.equal(publish.status, 201);
@@ -193,12 +212,13 @@ test('deletion stays in its anonymous scope and prevents late puts while preserv
     headers: { Origin: site, ...(token ? { Authorization: 'Bearer ' + token } : {}) },
   }), env);
   const work = { title: '作品', html: '<!doctype html><main>保留的公开作品</main>', data: { shared: 1 } };
-  const shared = await worker.fetch(new Request(origin + '/api/works', {
-    method: 'POST',
-    headers: { Origin: origin, 'Content-Type': 'application/json', 'Idempotency-Key': id },
+  const shared = await worker.fetch(new Request(publicationPath, {
+    method: 'PUT',
+    headers: { Origin: origin, 'Content-Type': 'application/json', Authorization: 'Bearer ' + bearer },
     body: JSON.stringify(work),
   }), env);
   assert.equal(shared.status, 201);
+  const { id: publicId } = await shared.json();
   assert.equal((await put(id)).status, 200);
   assert.equal((await remove(url, '')).status, 401);
   assert.equal((await remove(url, bearer, 'https://unrelated.example')).status, 403);
@@ -224,6 +244,6 @@ test('deletion stays in its anonymous scope and prevents late puts while preserv
   assert.ok([200, 410].includes(putResponse.status));
   assert.equal(deleteResponse.status, 200);
   assert.equal((await get(racingUrl)).status, 404);
-  const publicResponse = await worker.fetch(new Request(origin + '/api/works/' + id), env);
+  const publicResponse = await worker.fetch(new Request(origin + '/api/works/' + publicId), env);
   assert.deepEqual(await publicResponse.json(), work);
 });
