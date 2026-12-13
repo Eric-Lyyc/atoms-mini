@@ -34,3 +34,13 @@ export interface WorkSnapshot {
   html: string;
   data: DataValue;
 }
+
+export interface PublicWork {
+  id: string;
+  title: string;
+}
+
+export interface PublicWorkList {
+  works: PublicWork[];
+  cursor: string | null;
+}

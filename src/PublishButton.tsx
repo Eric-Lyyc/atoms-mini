@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { ArrowUpRight, Check, Copy, Globe2 } from 'lucide-react';
-import { CloudErrorCode, CloudRequestError, projectPublication } from './cloudWorkspace';
+import { CloudErrorCode, CloudRequestError, onProjectPublication, projectPublication } from './cloudWorkspace';
 import type { WorkSnapshot } from './cloudProtocol';
 import { t } from './copy';
 import { readProject, RunStatus } from './storage';
@@ -25,10 +25,14 @@ export function PublishButton({ projectId, eligible, onError }: PublishProps) {
 
   useEffect(() => {
     const request = new AbortController();
+    const unsubscribe = onProjectPublication(({ projectId: owner, workId }) => {
+      if (owner === projectId) setPublishedId(workId);
+    });
     void projectPublication(projectId, request.signal).then((id) => {
       if (id && !request.signal.aborted) setPublishedId(id);
     }).catch(() => undefined);
     return () => {
+      unsubscribe();
       request.abort();
       opening.current?.abort();
       pending.current?.abort();

@@ -11,6 +11,7 @@ const browser = await chromium.launch({ executablePath: process.env.ATOMS_CHROMI
 const context = await browser.newContext({ viewport: { width: 1280, height: 850 }, acceptDownloads: true });
 const page = await context.newPage();
 const requests = [];
+const publications = new Map();
 const raceModels = { a: 'browser-fixture-a', b: 'browser-fixture-b' };
 const healthFixture = { ok: true, generationEnabled: true, planningEnabled: true, model: 'browser-fixture', raceModels };
 const homeTitle = '用一句话，造一个应用。';
@@ -99,6 +100,14 @@ try {
   });
   // 仅拦截测试浏览器的请求。此脚本不会向生产模型发付费调用。
   await page.route('**/api/health', (route) => route.fulfill({ json: healthFixture }));
+  await page.route('**/api/workspace/projects/*/publication', async (route) => {
+    const id = new URL(route.request().url()).pathname.split('/').at(-2);
+    assert.match(route.request().headers().authorization, /^Bearer /);
+    if (route.request().method() === 'PUT' && !publications.has(id)) {
+      publications.set(id, { id: crypto.randomUUID(), ...route.request().postDataJSON() });
+    }
+    await route.fulfill({ json: { id: publications.get(id)?.id ?? null } });
+  });
   await page.route('**/api/generate', async (route) => {
     const payload = route.request().postDataJSON();
     requests.push(payload);
@@ -125,6 +134,7 @@ try {
   assert.equal(requests.length, 0);
   await click('开始生成');
   await sandbox().getByRole('heading', { name: '第一版任务板' }).waitFor();
+  await sandbox().getByRole('checkbox', { name: '整理本周项目清单' }).waitFor();
   const mainProject = new URL(page.url()).hash;
   await addTask('保留业务数据');
 
@@ -139,23 +149,14 @@ try {
   assert.ok(Math.abs(preview.gap - preview.expectedGap) < 2);
   await page.setViewportSize({ width: 1280, height: 850 });
 
-  const workId = 'ad4a4adf-ab04-4ec2-b4e0-83d08facc770';
-  const publicationPath = '**/api/workspace/projects/' + mainProject.split('/')[1] + '/publication';
-  let publicationWrites = 0;
-  await page.route(publicationPath, async (route) => {
-    assert.match(route.request().headers().authorization, /^Bearer /);
-    if (route.request().method() === 'PUT') {
-      publicationWrites++;
-      assert.equal(route.request().postDataJSON().title, '第一版任务板');
-    }
-    await route.fulfill({ json: { id: publicationWrites ? workId : null } });
-  });
-  await click('发布');
-  await click('确认发布');
+  await click('已发布');
+  const work = publications.get(mainProject.split('/')[1]);
+  assert.equal(work.title, '第一版任务板');
+  assert.equal(work.data, null);
   const workLink = page.getByRole('textbox', { name: '作品链接' });
   await workLink.waitFor();
   const href = await workLink.inputValue();
-  assert.equal(new URL(href).pathname, '/p/' + workId);
+  assert.equal(new URL(href).pathname, '/p/' + work.id);
   await click('返回正式预览');
   await page.reload();
   await click('已发布');
@@ -163,7 +164,7 @@ try {
   assert.equal(await page.getByRole('link', { name: '打开作品' }).getAttribute('href'), href);
   assert.equal(await page.getByRole('button', { name: '确认发布' }).count(), 0);
   await click('返回正式预览');
-  assert.equal(publicationWrites, 1);
+  assert.equal(publications.size, 1);
 
   turn = 1;
   await send('换成深色主题', '发送修改');

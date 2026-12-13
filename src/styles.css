@@ -113,6 +113,12 @@ h1, h2, p { margin: 0; }
 .recent-item { display: flex; align-items: center; justify-content: start; gap: 8px; padding: 12px; border: 1px solid var(--line); border-radius: 9px; background: #fff; text-align: left; min-width: 0; }
 .recent-item span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .recent-item svg:last-child { margin-left: auto; color: #676384; }
+.public-works ul { list-style: none; padding: 0; margin: 0; }
+.public-works li { min-width: 0; }
+.public-works a { color: var(--ink); text-decoration: none; }
+.public-works a:hover { color: var(--accent); border-color: #d7cef4; }
+.public-work-message { font-size: 13px; color: var(--muted); margin-top: 8px; }
+.public-work-more { margin-top: 10px; }
 .workspace { display: grid; grid-template-columns: minmax(270px, 330px) minmax(0, 1fr); min-width: 0; min-height: 0; height: calc(100dvh - 64px); }
 .chat-pane, .stage-pane { min-width: 0; min-height: 0; display: flex; flex-direction: column; }
 .chat-pane { background: #fff; border-right: 1px solid var(--line); }
