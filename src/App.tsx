@@ -11,6 +11,7 @@ import { PlanPhase } from './projectPlan';
 import { PLAN_MAX_PROMPT_LENGTH } from './planProtocol';
 import { PreviewPane } from './PreviewPane';
 import { PublishButton } from './PublishButton';
+import { PublicWorks } from './PublicWorks';
 import { CloudErrorCode, CloudSyncStatus } from './cloudWorkspace';
 import { standaloneHtml } from './preview';
 import type { DataValue } from './preview';
@@ -178,6 +179,7 @@ function Composer({ state, home = false }: { state: Workspace; home?: boolean })
           : <button type="submit" className="button primary" disabled={!canSend} aria-label={sendLabel} title={home ? undefined : sendLabel}>
             {home && sendLabel}<ArrowUp size={16}/></button>}
       </div>
+      {state.health?.generationEnabled && <p className="composer-mode-hint">{t('autoPublishNotice')}</p>}
       {settingsFailed && <p className="error" role="alert">{t('composerSettingsFailed')}</p>}
       {state.online && state.health?.generationEnabled && (planning ? !planningAvailable : !raceAvailable) &&
         <p className="composer-mode-hint">{planning ? t('planning_unavailable') : t('race_unavailable')}</p>}
@@ -300,6 +302,7 @@ function Home({ state }: { state: Workspace }) {
         <div><h2>{t('replay')}</h2><p>{t('replayHint')}</p></div>
         <button type="button" className="button soft" onClick={() => void state.openReplay()} disabled={state.busy}>{t('replayButton')}<ArrowUpRight size={15}/></button>
       </div>
+      <PublicWorks/>
       {state.projects.length > 0 && <section className="recent">
         <h2>{t('recent')}</h2>
         <div className="recent-grid">{state.projects.slice(0, 3).map((project) => <button className="recent-item" type="button" key={project.id} onClick={() => state.open(project.id)}>

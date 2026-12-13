@@ -9,7 +9,7 @@ import { PlanPhase, planRequest, type PlanAnswersRevision } from './projectPlan'
 import {
   createProject, startRun, readProject, saveBusinessData, commitVersion, finishRun,
   ProjectKind, RunStatus, resumePendingRun, readComposerSettings, updateComposerSettings, prepareCloudWrite,
-  resolvePlanRequest, saveCandidates, startPlan,
+  confirmAutomaticPublication, resolvePlanRequest, saveCandidates, startPlan,
 } from './storage';
 import { ComposerMode, Direction } from './types';
 
@@ -59,11 +59,29 @@ test('sample data persists across reload and stale versions cannot write', async
   const next = await commitVersion(project.id, iteration.id, artifact, revised.dataRevision, { model: 'test', elapsedMs: 7, checks: 3 });
   await assert.rejects(saveBusinessData(project.id, first.currentId!, revised.dataRevision, { tasks: [2] }), /conflict/);
   const reopened = await readProject(project.id);
+  assert.equal(reopened.autoPublishVersion, undefined);
   assert.equal(reopened.currentId, next.currentId);
   assert.deepEqual(reopened.data, { tasks: [1] });
   assert.equal(reopened.versions.length, 2);
   assert.equal(reopened.messages.length, 4);
   assert.equal(reopened.runs.length, 2);
+});
+
+test('automatic publication keeps the first completed generation and its receipt across edits', async () => {
+  const project = await createProject(ProjectKind.Real);
+  const first = await startRun(project.id, 'first');
+  const metrics = { model: 'test', elapsedMs: 1, checks: 3 };
+  await saveCandidates(project.id, first.id, [], false);
+  assert.equal((await readProject(project.id)).autoPublishVersion, undefined);
+  const completed = await commitVersion(project.id, first.id, artifact, 0, metrics);
+  assert.equal(completed.autoPublishVersion, completed.currentId);
+  assert.equal(completed.autoPublished, undefined);
+  await confirmAutomaticPublication(project.id, completed.currentId!);
+  const second = await startRun(project.id, 'revision');
+  const revised = await commitVersion(project.id, second.id, { ...artifact, title: 'revision' }, 0, metrics);
+  assert.notEqual(revised.currentId, completed.currentId);
+  assert.equal(revised.autoPublishVersion, completed.currentId);
+  assert.equal(revised.autoPublished, true);
 });
 
 test('competing jobs and writes against changed data are atomic', async () => {

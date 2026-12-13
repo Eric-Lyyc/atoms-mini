@@ -1,6 +1,6 @@
 import {
   PUBLISH_REQUEST_LIMIT, PUBLISH_SOURCE_LIMIT, PUBLISH_TITLE_LIMIT, UUID_PATTERN, WORKSPACE_REQUEST_LIMIT,
-  type WorkSnapshot, type WorkspaceProject, type WorkspaceProjectSummary, type WorkspaceRevision, type WorkspaceWrite,
+  type PublicWork, type PublicWorkList, type WorkSnapshot, type WorkspaceProject, type WorkspaceProjectSummary, type WorkspaceRevision, type WorkspaceWrite,
 } from '../src/cloudProtocol';
 import { DATA_LIMIT, encodeData, validateSource, type DataValue } from '../src/previewRuntime';
 import { ProjectKind, RunStatus } from '../src/types';
@@ -39,6 +39,10 @@ export interface CloudEnv {
 
 const workspaceRoot = '/api/workspace/projects';
 const worksRoot = '/api/works';
+const directoryPath = '/api/works/directory';
+const directoryName = 'public-work-directory';
+const directoryPrefix = 'listed:';
+const workPageSize = 18;
 const metadataPrefix = 'meta:';
 const workspaceDeletionPrefix = 'deleted:';
 const workKey = 'work';
@@ -121,6 +125,10 @@ function methodNotAllowed(allow: string): Response {
   return jsonError(new GenerationError(ErrorCode.MethodNotAllowed, 405), { Allow: allow });
 }
 
+function blockedWork(env: CloudEnv, id: string): boolean {
+  return env.PUBLISHED_WORKS_BLOCKED_IDS?.split(',').some((blocked) => blocked.trim() === id) ?? false;
+}
+
 async function projectPublication(request: Request, url: URL, env: CloudEnv, projectId: string, ip: string): Promise<Response> {
   if (request.method !== 'GET' && request.method !== 'PUT') return methodNotAllowed('GET, PUT');
   const scope = await workspaceName(request);
@@ -139,7 +147,13 @@ async function projectPublication(request: Request, url: URL, env: CloudEnv, pro
   if (!env.PUBLISH_WRITE_RATE_LIMIT) throw new GenerationError(ErrorCode.ServiceUnavailable, 503);
   await limited(env.PUBLISH_WRITE_RATE_LIMIT, ip);
   const result = await objectRequest(env.PUBLISHED_WORKS, id, request);
-  return result.ok ? ok({ id }, result.status) : result;
+  if (!result.ok) return result;
+  // 目录只使用已保存快照的标题，重试可以补齐目录，且不会覆盖首次快照。
+  const entry = await result.json() as { title: string };
+  const indexed = await objectRequest(env.PUBLISHED_WORKS, directoryName, new Request(new URL(directoryPath, url), {
+    method: 'PUT', body: JSON.stringify({ id, title: entry.title }),
+  }));
+  return indexed.ok ? ok({ id }, result.status) : indexed;
 }
 
 export function cloudRequest(request: Request, url: URL, env: CloudEnv): Promise<Response> | undefined {
@@ -170,12 +184,17 @@ export function cloudRequest(request: Request, url: URL, env: CloudEnv): Promise
   }
   if (path === worksRoot || path.startsWith(worksRoot + '/')) {
     return callCloud(async () => {
-      const id = path.slice(worksRoot.length + 1);
       if (method !== 'GET') return methodNotAllowed('GET');
-      if (!uuid(id) || env.PUBLISHED_WORKS_BLOCKED_IDS?.split(',').some((blocked) => blocked.trim() === id)) {
-        return invalidRequest(404);
-      }
       if (!env.PUBLISHED_WORKS) throw new GenerationError(ErrorCode.ServiceUnavailable, 503);
+      if (path === worksRoot) {
+        const target = new URL(directoryPath + url.search, url);
+        const result = await objectRequest(env.PUBLISHED_WORKS, directoryName, new Request(target));
+        if (!result.ok) return result;
+        const page = await result.json() as PublicWorkList;
+        return ok({ ...page, works: page.works.filter(({ id }) => !blockedWork(env, id)) });
+      }
+      const id = path.slice(worksRoot.length + 1);
+      if (!uuid(id) || blockedWork(env, id)) return invalidRequest(404);
       return objectRequest(env.PUBLISHED_WORKS, id, request);
     });
   }
@@ -193,6 +212,8 @@ function validProject(value: unknown, id: string): value is WorkspaceProject['pr
     typeof item.artifact.title === 'string' && typeof item.artifact.summary === 'string' &&
     Array.isArray(item.artifact.plan) && Array.isArray(item.artifact.limitations) && isRecord(item.metrics));
   const currentValid = value.currentId === null || value.versions.some((item) => item.id === value.currentId);
+  const publicationValid = value.autoPublishVersion === undefined || value.versions.some((item) => item.id === value.autoPublishVersion);
+  if (!publicationValid || (value.autoPublished !== undefined && (value.autoPublished !== true || !value.autoPublishVersion))) return false;
   const runsValid = value.runs.every((item: unknown) => isRecord(item) && uuid(item.id) &&
     revision(item.created) && typeof item.prompt === 'string' && Object.values(RunStatus).some((status) => status === item.status));
   const messagesValid = value.messages.every((item: unknown) => isRecord(item) && uuid(item.runId) &&
@@ -281,12 +302,40 @@ function workSnapshot(input: unknown): WorkSnapshot {
   return { title: input.title, html: input.html, data: dataValue(input.data) };
 }
 
+async function workDirectory(request: Request, storage: ObjectStorage, url: URL): Promise<Response> {
+  if (request.method === 'GET') {
+    const cursor = url.searchParams.get('cursor');
+    if (cursor !== null && (!/^\d{16}:/.test(cursor) || !uuid(cursor.slice(17)))) return invalidRequest();
+    const rows = await storage.list<PublicWork>({ prefix: directoryPrefix,
+      startAfter: cursor ? directoryPrefix + cursor : undefined, limit: workPageSize + 1 });
+    const page = Array.from(rows).slice(0, workPageSize);
+    return ok({ works: page.map(([, item]) => item),
+      cursor: rows.size > workPageSize ? page.at(-1)?.[0].slice(directoryPrefix.length) : null });
+  }
+  if (request.method !== 'PUT') return methodNotAllowed('GET, PUT');
+  const input = await readRequestJson(request, 1024);
+  if (!exactFields(input, ['id', 'title']) || !uuid(input.id) || typeof input.title !== 'string' ||
+      !input.title.trim() || input.title.length > PUBLISH_TITLE_LIMIT) return invalidRequest();
+  const work: PublicWork = { id: input.id, title: input.title };
+  const marker = 'entry:' + work.id;
+  // 反向时间戳让现有前缀分页按发布时间倒序，标记防止重试重复入列。
+  const rank = String(Number.MAX_SAFE_INTEGER - Date.now()).padStart(16, '0');
+  await storage.transaction(async (transaction) => {
+    if (await transaction.get(marker)) return;
+    await transaction.put(directoryPrefix + rank + ':' + work.id, work);
+    await transaction.put(marker, true);
+  });
+  return new Response(null, { status: 204 });
+}
+
 export class PublishedWork {
   constructor(private readonly state: { storage: ObjectStorage }) {}
 
   fetch(request: Request): Promise<Response> {
     return callCloud(async () => {
       const storage = this.state.storage;
+      const url = new URL(request.url);
+      if (url.pathname === directoryPath) return workDirectory(request, storage, url);
       if (request.method === 'GET') {
         const snapshot = await storage.get<WorkSnapshot>(workKey);
         return snapshot ? ok(snapshot) : invalidRequest(404);
@@ -296,13 +345,14 @@ export class PublishedWork {
       }
       if (request.method !== 'PUT') return methodNotAllowed('GET, HEAD, PUT');
       const snapshot = workSnapshot(await readRequestJson(request, PUBLISH_REQUEST_LIMIT));
-      const created = await storage.transaction(async (transaction) => {
+      const result = await storage.transaction(async (transaction) => {
         // 首次快照在一个事务内提交，重试和并发确认均返回同一个已保存作品。
-        if (await transaction.get(workKey)) return false;
+        const stored = await transaction.get<WorkSnapshot>(workKey);
+        if (stored) return { status: 200, title: stored.title };
         await transaction.put(workKey, snapshot);
-        return true;
+        return { status: 201, title: snapshot.title };
       });
-      return new Response(null, { status: created ? 201 : 200 });
+      return ok({ title: result.title }, result.status);
     });
   }
 }

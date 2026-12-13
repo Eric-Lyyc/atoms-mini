@@ -55,6 +55,8 @@ export type Project = {
   messages: { speaker: 'user' | 'assistant'; text: string; runId: string }[];
   plan?: PlanDraft;
   composerSettings?: ComposerSettings;
+  autoPublishVersion?: string;
+  autoPublished?: true;
 };
 
 type CloudWrite = WorkspaceRevision & { body: string };
@@ -493,6 +495,8 @@ export function commitVersion(id: string, runId: string, artifact: Artifact, dat
     const version: Version = { id: crypto.randomUUID(), created: Date.now(), artifact, metrics, restoredFrom };
     project.versions.push(version);
     project.currentId = version.id;
+    // 发布意图随正式版本入库，刷新和离线恢复也会重试同一版。
+    if (project.kind === ProjectKind.Real && !restoredFrom) project.autoPublishVersion ??= version.id;
     project.title = artifact.title;
     run.status = RunStatus.Done;
     if (project.plan?.runId === runId) project.plan.phase = PlanPhase.Built;
@@ -508,6 +512,12 @@ export function saveBusinessData(id: string, versionId: string, revision: number
     project.data = data;
     project.dataRevision += 1;
     return project;
+  });
+}
+
+export function confirmAutomaticPublication(id: string, versionId: string): Promise<void> {
+  return modify(id, (project) => {
+    if (project.autoPublishVersion === versionId) project.autoPublished = true;
   });
 }
 
@@ -640,6 +650,8 @@ export function resolveCloudConflict(snapshot: WorkspaceProject): Promise<{ copy
     if (!local || (state && state.revision === state.confirmedRevision)) return undefined;
     if (local.runs.at(-1)?.status === RunStatus.Running) throw new Error(StorageError.Busy);
     const copy = { ...local, id: crypto.randomUUID(), updated: Date.now() };
+    delete copy.autoPublishVersion;
+    delete copy.autoPublished;
     const restored = restoredProject(snapshot.project, local);
     await requestValue(projects.put(restored));
     await requestValue(cloud.put(confirmedState(snapshot)));

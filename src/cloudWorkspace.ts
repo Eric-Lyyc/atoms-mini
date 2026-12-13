@@ -1,8 +1,8 @@
 import { UUID_PATTERN, type WorkSnapshot, type WorkspaceProject, type WorkspaceProjectList, type WorkspaceRevision } from './cloudProtocol';
 import {
-  applyCloudProject, confirmCloudWrite, confirmProjectDeletion, deleteLocalProject, isProjectDeleted,
+  applyCloudProject, confirmAutomaticPublication, confirmCloudWrite, confirmProjectDeletion, deleteLocalProject, isProjectDeleted,
   listPendingProjectDeletions, listProjectIds, localCloudState, onProjectChange, onProjectDeletion,
-  prepareCloudWrite, resolveCloudConflict, StorageError, type Project,
+  prepareCloudWrite, ProjectKind, readProject, resolveCloudConflict, StorageError, type Project,
 } from './storage';
 
 export enum CloudSyncStatus {
@@ -30,6 +30,7 @@ const identityDatabase = 'atoms-mini-identity';
 const identityStore = 'credentials';
 const requestTimeout = 20_000;
 let identity: Promise<string> | undefined;
+const publicationEvents = new EventTarget();
 
 export function workspaceIdentity(): Promise<string> {
   identity ??= new Promise<string>((resolve, reject) => {
@@ -97,8 +98,77 @@ export async function projectPublication(id: string, signal: AbortSignal, snapsh
   const result = await privateRequest<{ id: string | null }>(workspacePath + '/' + id + '/publication', signal,
     snapshot ? 'PUT' : 'GET', snapshot && JSON.stringify(snapshot));
   if (!snapshot && result.id === null) return null;
-  if (typeof result.id === 'string' && UUID_PATTERN.test(result.id)) return result.id;
+  if (typeof result.id === 'string' && UUID_PATTERN.test(result.id)) {
+    if (snapshot) publicationEvents.dispatchEvent(new CustomEvent('published', { detail: { projectId: id, workId: result.id } }));
+    return result.id;
+  }
   throw new CloudRequestError(CloudErrorCode.Unavailable);
+}
+
+export function onProjectPublication(listener: (event: { projectId: string; workId: string }) => void): () => void {
+  const receive = (event: Event) => listener((event as CustomEvent<{ projectId: string; workId: string }>).detail);
+  publicationEvents.addEventListener('published', receive);
+  return () => publicationEvents.removeEventListener('published', receive);
+}
+
+function automaticPublication(signal: AbortSignal) {
+  const pending = new Set<string>();
+  const completed = new Set<string>();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let running = false;
+
+  function schedule(delay = 0): void {
+    if (!pending.size || running || timer || signal.aborted || !navigator.onLine) return;
+    timer = setTimeout(() => {
+      timer = undefined;
+      void deliver();
+    }, delay);
+  }
+
+  async function deliver(): Promise<void> {
+    running = true;
+    let retryDelay = 0;
+    try {
+      for (const id of [...pending]) {
+        if (signal.aborted || !navigator.onLine) break;
+        pending.delete(id);
+        try {
+          const project = await readProject(id);
+          const version = project.versions.find(({ id: versionId }) => versionId === project.autoPublishVersion);
+          if (project.kind !== ProjectKind.Real || !version) continue;
+          if (project.autoPublished) {
+            completed.add(id);
+            continue;
+          }
+          // 公开快照只包含应用本身，访客从应用的初始数据开始体验。
+          await projectPublication(id, signal, { title: version.artifact.title, html: version.artifact.html, data: null });
+          completed.add(id);
+          await confirmAutomaticPublication(id, version.id);
+          pending.delete(id);
+        } catch (error) {
+          const cloudError = error instanceof CloudRequestError ? error : undefined;
+          if (cloudError?.code !== CloudErrorCode.RateLimited && cloudError?.code !== CloudErrorCode.Unavailable &&
+              !(error instanceof TypeError) && !(error instanceof DOMException && error.name === 'TimeoutError')) continue;
+          // 发布退避独立于云备份，保留任务并等待服务可用。
+          pending.add(id);
+          retryDelay = (cloudError?.retryAfter || 15) * 1000;
+          break;
+        }
+      }
+    } finally {
+      running = false;
+      schedule(retryDelay);
+    }
+  }
+
+  signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
+  return {
+    add(id: string) {
+      if (!completed.has(id)) pending.add(id);
+      schedule();
+    },
+    remove: (id: string) => pending.delete(id),
+  };
 }
 
 async function remoteProject(id: string, signal: AbortSignal): Promise<WorkspaceProject | undefined> {
@@ -127,6 +197,7 @@ type WorkspaceCloudOptions = {
 
 export function workspaceCloud(options: WorkspaceCloudOptions) {
   const stop = new AbortController();
+  const publicWorks = automaticPublication(stop.signal);
   const queued = new Set<string>();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let running = false;
@@ -145,6 +216,7 @@ export function workspaceCloud(options: WorkspaceCloudOptions) {
 
   function enqueue(id: string): void {
     queued.add(id);
+    publicWorks.add(id);
     options.state(id, { status: CloudSyncStatus.Pending });
     schedule();
   }
@@ -154,7 +226,10 @@ export function workspaceCloud(options: WorkspaceCloudOptions) {
     const snapshot = await remoteProject(id, stop.signal);
     if (!snapshot) return undefined;
     const project = await applyCloudProject(snapshot);
-    if (project) options.state(id, { status: CloudSyncStatus.Synced });
+    if (project) {
+      publicWorks.add(id);
+      options.state(id, { status: CloudSyncStatus.Synced });
+    }
     return project;
   }
 
@@ -255,7 +330,10 @@ export function workspaceCloud(options: WorkspaceCloudOptions) {
       }
       if (scan) {
         scan = false;
-        for (const id of await listProjectIds()) queued.add(id);
+        for (const id of await listProjectIds()) {
+          queued.add(id);
+          publicWorks.add(id);
+        }
       }
       const batch = Array.from(queued);
       for (const [index, id] of batch.entries()) {
@@ -291,6 +369,7 @@ export function workspaceCloud(options: WorkspaceCloudOptions) {
   const unsubscribe = onProjectChange(enqueue);
   const unsubscribeDeletion = onProjectDeletion((id) => {
     queued.delete(id);
+    publicWorks.remove(id);
     scheduleDeletions();
   });
   return {

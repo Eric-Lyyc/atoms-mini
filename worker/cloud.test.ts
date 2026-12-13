@@ -141,7 +141,7 @@ test('a project reuses its first publication across concurrent writes and authen
   assert.deepEqual(second, first);
   assert.deepEqual(await (await get(auth, 'false')).json(), first);
   assert.deepEqual(await (await get({ Authorization: 'Bearer ' + credential() })).json(), { id: null });
-  const changed = await put({ ...work, data: { shared: 2 } });
+  const changed = await put({ ...work, title: '后续标题', data: { shared: 2 } });
   assert.equal(changed.status, 200);
   assert.deepEqual(await changed.json(), first);
   const incoming = new Request(base + '/' + first.id);
@@ -149,7 +149,11 @@ test('a project reuses its first publication across concurrent writes and authen
   assert.match(published.headers.get('Content-Type') ?? '', /^application\/json/);
   assert.equal(published.headers.get('Cache-Control'), 'no-store');
   assert.deepEqual(await published.json(), work);
+  const directory = await worker.fetch(new Request(base), { ...env, PUBLISHING_ENABLED: 'false' });
+  assert.deepEqual(await directory.json(), { works: [{ id: first.id, title: work.title }], cursor: null });
   assert.equal((await worker.fetch(incoming, { ...env, PUBLISHED_WORKS_BLOCKED_IDS: first.id })).status, 404);
+  assert.deepEqual(await (await worker.fetch(new Request(base), { ...env, PUBLISHED_WORKS_BLOCKED_IDS: first.id })).json(),
+    { works: [], cursor: null });
   const oldWriter = await worker.fetch(new Request(base, { method: 'POST' }), env);
   assert.equal(oldWriter.status, 405);
   const legacy = env.PUBLISHED_WORKS.get(env.PUBLISHED_WORKS.idFromName(id));
@@ -182,6 +186,29 @@ test('workspace IP write limit is independent of per-workspace and publishing li
     body: JSON.stringify({ title: '作品', html: '<!doctype html><main>发布</main>', data: null }),
   }), env);
   assert.equal(publish.status, 201);
+});
+
+test('public directory pages contain every work once', async () => {
+  const env = {
+    PUBLISHING_ENABLED: 'true',
+    PUBLISHED_WORKS: namespace((state) => new PublishedWork(state)),
+    PUBLISH_WRITE_RATE_LIMIT: allow,
+  };
+  const auth = 'Bearer ' + credential();
+  const entries = await Promise.all(Array.from({ length: 19 }, async (_, index) => {
+    const project = origin + '/api/workspace/projects/' + crypto.randomUUID() + '/publication';
+    const response = await worker.fetch(new Request(project, {
+      method: 'PUT', headers: { Origin: origin, Authorization: auth, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: '作品 ' + index, html: '<!doctype html><main>公开作品</main>', data: null }),
+    }), env);
+    assert.equal(response.status, 201);
+    return (await response.json()).id as string;
+  }));
+  const first = await (await worker.fetch(new Request(origin + '/api/works'), env)).json();
+  assert.equal(first.works.length, 18);
+  const next = await (await worker.fetch(new Request(origin + '/api/works?cursor=' + encodeURIComponent(first.cursor)), env)).json();
+  assert.equal(next.cursor, null);
+  assert.deepEqual([...first.works, ...next.works].map(({ id }) => id).sort(), entries.sort());
 });
 
 test('deletion stays in its anonymous scope and prevents late puts while preserving a published snapshot', async () => {
